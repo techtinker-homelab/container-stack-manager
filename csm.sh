@@ -65,7 +65,7 @@ _check_cmd() {
     command -v "$1" >/dev/null 2>&1
 }
 
-_tput_safe() { _check_command tput && tput "$@" 2>/dev/null || true; }
+_tput_safe() { _check_cmd tput && tput "$@" 2>/dev/null || true; }
 
 _color_setup() {
     if [[ -n ${CSM_NO_COLOR:-} || ! -t 1 ]]; then
@@ -221,17 +221,17 @@ _detect_runtime() {
 
     _log STEP "_detect_runtime: probing container runtimes..."
 
-    if _check_command podman && podman compose version >/dev/null 2>&1; then
+    if _check_cmd podman && podman compose version >/dev/null 2>&1; then
         declare -g csm_cmd="podman"
         _log STEP "_detect_runtime: using podman"
-    elif _check_command docker && docker compose version >/dev/null 2>&1; then
+    elif _check_cmd docker && docker compose version >/dev/null 2>&1; then
         declare -g csm_cmd="docker"
         _log STEP "_detect_runtime: using docker"
-    elif _check_command docker; then
+    elif _check_cmd docker; then
         # Docker is present but compose subcommand may be separate plugin
         declare -g csm_cmd="docker"
         _log STEP "_detect_runtime: using docker (fallback)"
-    elif _check_command podman; then
+    elif _check_cmd podman; then
         declare -g csm_cmd="podman"
         _log STEP "_detect_runtime: using podman (fallback)"
     else
