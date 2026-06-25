@@ -881,10 +881,10 @@ secret() {
     shift || true
 
     case "$action" in
-        ls|list)     secret_list   "$@" ;;
-        rm|remove)   secret_remove "$@" ;;
-        ""|create)   secret_create "$@" ;;
-        *)           _log EXIT "Unknown secret action: '$action' (use: ls, rm, or omit to create)" ;;
+        ls|list)        secret_list   "$@" ;;
+        rm|remove)      secret_remove "$@" ;;
+        nw|new|create)  secret_create "$@" ;;
+        *) _log EXIT "Unknown secret action: '$action' (options: cr (create/new), ls (list), rm (remove))" ;;
     esac
 }
 
@@ -1535,7 +1535,7 @@ ${bld}Stack Operations:${rst}
 ${bld}Information:${rst}
     g  | logs     <stack> [n]   Follow logs (default: last 50 lines)
     i  | inspect  <stack>       Inspect stack configuration
-    l  | ls | list [flags]     List all stacks (default: no ports, use -p/--ports to show)
+    l  | ls | list [flags]      List all stacks (default: no ports, use -p/--ports to show)
     s  | status   <stack>       Show container/service status for a stack
     ps            [stack]       List all containers (formatted, colorized)
     net           [action]      Network info: host | inspect [name] | list
@@ -1546,16 +1546,16 @@ ${bld}Configuration:${rst}
     cfg | config (show|edit|reload)  Display, edit, or reload CSM configs
 
 ${bld}Secrets:${rst}
-    secret [ls|rm] <name>       Create, list, or remove Docker secrets (swarm required)
+    secret [ls|new|rm] <name>   Create, list, or remove Docker secrets (swarm required)
 
 ${bld}Options:${rst}
-    -a | --aliases          Print shell aliases to eval in your shell rc
-    -h | --help             Show this help
-    -v | --version          Show version
+    -a | --aliases              Print shell aliases to eval in your shell rc
+    -h | --help                 Show this help
+    -v | --version              Show version
 
 ${bld}ls flags:${rst}
-    -p | --ports              Show port mappings (requires port lookups)
-    --no-unmanaged            Skip unmanaged compose project detection
+    -p | --ports                Show port mappings (requires port lookups)
+    --no-unmanaged              Skip unmanaged compose project detection
 
 ${bld}Container Stack Manager (csm.sh) version:${rst} ${mgn}${csm_version}${rst}
 EOF
