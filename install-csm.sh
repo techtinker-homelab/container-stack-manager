@@ -49,6 +49,7 @@ fi
 # NOTE: Change these to work on your intended container host
 var_defaults() {
     CSM_VERSION="${csm_version:-${CSM_VERSION:-undefined}}"
+    CSM_REPO_PATH="${CSM_REPO_PATH:-${script_path}}"
 
     # Container runtime (docker or podman, leave blank to choose during installation)
     CSM_RUNTIME="${CSM_RUNTIME:-docker}"
@@ -293,6 +294,7 @@ _vars_setup() {
     declare -ga csm_var_order
     csm_var_order=(
         CSM_VERSION
+        CSM_REPO_PATH
         CSM_RUNTIME
         CSM_GID
         CSM_UID

@@ -1503,6 +1503,27 @@ ALIAS
 }
 
 # =============================================================================
+# SELF-UPGRADE
+# =============================================================================
+
+csm_upgrade() {
+    local repo_path="${CSM_REPO_PATH:-}"
+    local installer=""
+
+    if [[ -z "$repo_path" ]]; then
+        _log EXIT "CSM_REPO_PATH is not set in user.conf. Re-run install-csm.sh to set it, then retry."
+    fi
+
+    installer="${repo_path}/install-csm.sh"
+    if [[ ! -f "$installer" ]]; then
+        _log EXIT "Installer not found at ${installer}. Verify CSM_REPO_PATH in user.conf."
+    fi
+
+    _log INFO "Running upgrade from ${repo_path} ..."
+    exec sudo bash "$installer" --update
+}
+
+# =============================================================================
 # HELP (public)
 # =============================================================================
 
@@ -1552,6 +1573,7 @@ ${bld}Options:${rst}
     -a | --aliases              Print shell aliases to eval in your shell rc
     -h | --help                 Show this help
     -v | --version              Show version
+    --upgrade                   Re-run the installer to upgrade csm (requires sudo)
 
 ${bld}ls flags:${rst}
     -p | --ports                Show port mappings (requires port lookups)
@@ -1575,6 +1597,7 @@ main() {
         -a | --aliases)     _print_aliases; exit 0 ;;
         -h | *help | "")    show_help; exit 0 ;;
         -v | --version)     echo "Container Stack Manager v-${mgn}${csm_version}${rst}"; exit 0 ;;
+        --upgrade)          csm_upgrade; exit 0 ;;
     esac
 
     _check_prereqs
