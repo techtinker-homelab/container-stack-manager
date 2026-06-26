@@ -18,7 +18,7 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.7.0"
+csm_version="0.7.1"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -27,6 +27,8 @@ forced_mode=0
 system_mode=0
 remove_mode=0
 update_mode=0
+
+user_home="$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)"
 
 # =============================================================================
 # ENSURE SCRIPT NOT SOURCED
@@ -62,7 +64,7 @@ var_defaults() {
 
     # Root directory for all stack files — default depends on install mode
     if [[ "${system_mode:-0}" == 0 ]]; then
-        CSM_DIR="${CSM_DIR:-${HOME}/stacks}"
+        CSM_DIR="${CSM_DIR:-${user_home}/stacks}"
     else
         CSM_DIR="${CSM_DIR:-/srv/stacks}"
     fi
@@ -390,10 +392,6 @@ _vars_setup() {
     # Owner/group setup (runtime-dependent, so after sourcing)
     csm_owner="${SUDO_USER:-$(id -un)}"
     csm_group="${CSM_GROUP:-docker}"   # default, overridden after runtime detection
-
-    # Resolve the invoking user's real home dir (sudo sets $HOME to /root)
-    local user_home
-    user_home="$(getent passwd "$csm_owner" | cut -d: -f6)"
 
     # Set fixed values as readonly globals (mode bits and home symlink never change)
     declare -gA readonly_list=(
