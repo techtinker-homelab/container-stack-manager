@@ -399,6 +399,7 @@ _vars_setup() {
         [csm_link]="${HOME}/stacks"
         [mode_auth]="600"
         [mode_conf]="660"
+        [mode_dirs]="700"
         [mode_exec]="770"
     )
     for var in "${!readonly_list[@]}"; do
@@ -903,11 +904,11 @@ _setup_folders() {
     # Set secrets directory to more restrictive permissions
     if [[ -d "$CSM_SECRETS" ]]; then
         if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would set secrets directory to mode $mode_auth"
+            _log INFO "Would set secrets directory to mode $mode_dirs"
         elif [[ "${system_mode:-0}" == 0 ]]; then
-            chmod "$mode_auth" "$CSM_SECRETS"
+            chmod "$mode_dirs" "$CSM_SECRETS"
         else
-            $var_sudo chmod "$mode_auth" "$CSM_SECRETS"
+            $var_sudo chmod "$mode_dirs" "$CSM_SECRETS"
         fi
     fi
 }
