@@ -29,12 +29,19 @@ A unified CLI tool for managing Docker or Podman Compose stacks on a single host
 
 **Prerequisites:** A Linux host (Debian, Ubuntu, Fedora, or Arch). You do not need a container runtime pre-installed; the installer can also handle this.
 
-| Requirement | Notes |
-|---|---|
-| bash ≥ 4.2 | Ships with most modern Linux distros |
-| sudo or root | Installer only; runtime does not need elevation |
+| Requirement | System install | Local install (`-l`) |
+|---|---|---|
+| bash ≥ 4.2 | required | required |
+| sudo or root | not needed | required |
 
 Docker or Podman will be detected automatically, or you can choose which to install during setup.
+
+### Install modes
+
+| Mode | Flag | Stacks directory | Binary location | Requires sudo |
+|---|---|---|---|---|
+| Local (default) | _(none)_ | `$HOME/stacks` | `~/.local/bin/csm` | no |
+| System | `-s` / `--system` | `/srv/stacks` | `/usr/local/bin/csm` | yes |
 
 ### Step-by-step
 
@@ -53,34 +60,46 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 3. **(Optional) Customize the installation:**
    You can change defaults before running the installer:
    ```bash
-   export CSM_DIR=/opt/docker    # default: /srv/stacks
-   export CSM_GID=987            # default: 2000
-   export CSM_UID=1005           # default: 1000
-   ```
--
-4. **Run the installer:**
-   ```bash
-   sudo ./install-csm.sh
+   export CSM_DIR=/opt/docker    # default: /srv/stacks (system) or $HOME/stacks (local)
+   export CSM_GID=987            # default: 2000 (system install only)
+   export CSM_UID=1005           # default: current user
    ```
 
-   The installer will prompt you for configuration values. Use `-f` flag to skip prompts (force mode):
+4. **Run the installer:**
+
+   **Local install** (default — installs to `$HOME/stacks`, no sudo required):
    ```bash
-   sudo ./install-csm.sh -f
+   ./install-csm.sh
+   ```
+
+   **System install** (installs to `/srv/stacks`, requires sudo):
+   ```bash
+   sudo ./install-csm.sh --system
+   ```
+
+   Use `-f` to skip confirmation prompts:
+   ```bash
+   ./install-csm.sh -f             # force local install
+   sudo ./install-csm.sh -fs       # force system install
    ```
 
 5. **The installer will:**
    1. Detect or offer to install Podman, Docker Local, or Docker Swarm
    2. Check / start the container service
-   3. Create a runtime group (`docker` or `podman`) at GID 2000 (if absent) and add your user to it
+   3. _(System only)_ Create a runtime group (`docker` or `podman`) at GID 2000 (if absent) and add your user to it
    4. Build the directory structure under `CSM_DIR`
    5. Copy core files (`csm.sh`) and set permissions
-   6. Create the `~/stacks` convenience symlink
-   7. Symlink `csm` into `/usr/local/bin`
+   6. _(System only)_ Create the `~/stacks` convenience symlink to `/srv/stacks`
+   7. Symlink `csm` into `/usr/local/bin` (system) or `~/.local/bin` (local)
 
 ### Post-Installation
 
-- **NOTE:** If you were added to the runtime group, **log out and log back in** to your terminal session (or reboot) so group ownership is applied before using the `csm` command.
-- Access your stacks at `~/stacks` (symlinked to `CSM_DIR`).
+- _(System install)_ **NOTE:** If you were added to the runtime group, **log out and log back in** so group membership takes effect before using `csm`.
+- _(Local install)_ Ensure `~/.local/bin` is in your `PATH` (the installer will remind you):
+  ```bash
+  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc  # or ~/.zshrc
+  ```
+- Access your stacks at `~/stacks` (local install) or the `~/stacks` symlink (system install).
 - Customize your setup by editing `user.conf`:
   ```bash
   csm config edit
@@ -103,10 +122,10 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 ```
 
 ### Installed Environment (Post-install)
-By default, CSM installs everything to `/srv/stacks` (accessible via `~/stacks` symlink).
+By default (system install), CSM installs everything to `/srv/stacks` (accessible via `~/stacks` symlink). With `--local`, the root is `$HOME/stacks` directly.
 
 ```
-/srv/stacks/                     ← CSM root directory (customizable via CSM_ROOT_DIR)
+/srv/stacks/        (system)  or  $HOME/stacks/  (local)   ← CSM root directory (CSM_DIR)
 ├── .backups/                    ← Automated stack backups
 │   └── <stack>/                 - Individual stack backups subfolder
 │       └── <stack>-YYYYMMDD_HHMMSS.tar.gz
@@ -228,12 +247,13 @@ csm <command> [<stack-name>] [options]
 
 | Command | Aliases | Description |
 |---|---|---|
-| `secret <name>` | | Create a Docker secret (swarm required) |
-| `secret ls` | | List all Docker secrets |
-| `secret rm <name>` | | Remove a Docker secret and its backup file |
+| `secret <name>` |  | Create a Docker secret (swarm required) |
+| `secret create <name>` | new | Explicit form of create |
+| `secret ls` | list | List all Docker secrets |
+| `secret rm <name>` | remove | Remove a Docker secret and its backup file |
 
 Secrets are stored in `CSM_DIR/.secrets/` as `<name>.secret` files with `600` permissions.
-- When creating a secret, CSM will:
+When creating a secret, CSM will (in order of precedence):
 1. Use an existing `.secret` file if present
 2. Read from stdin if piped
 3. Prompt for input interactively (hidden)
@@ -244,7 +264,8 @@ Secrets are stored in `CSM_DIR/.secrets/` as `<name>.secret` files with `600` pe
 |---|---|
 | `-h`, `--help` | Show help text |
 | `-v`, `--version` | Show version |
-| `--aliases` | Print shell aliases to eval in your shell rc |
+| `-a`, `--aliases` | Print shell aliases to eval in your shell rc |
+| `--upgrade` | Re-run the installer to upgrade csm (requires sudo for system installs) |
 
 ---
 

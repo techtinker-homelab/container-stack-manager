@@ -7,7 +7,7 @@
 # =============================================================================
 # Repository file layout (pre-install):
 #   ./<repo>/
-#   ├── csm.sh              ← Main runtime script (symlinked to /usr/local/bin/csm during install)
+#   ├── csm.sh              ← Main runtime script (symlinked to /usr/local/bin/csm or ~/.local/bin/csm during install)
 #   ├── csm-install.sh      ← One-shot installer (run once; sets up the environment)
 
 #   ├── example.env         ← Example environment template
@@ -1520,7 +1520,11 @@ csm_upgrade() {
     fi
 
     _log INFO "Running upgrade from ${repo_path} ..."
-    exec sudo bash "$installer" --update
+    if [[ "${CSM_SYSTEM_INSTALL:-0}" == 1 ]]; then
+        exec sudo bash "$installer" --update --system
+    else
+        exec bash "$installer" --update
+    fi
 }
 
 # =============================================================================
@@ -1567,13 +1571,16 @@ ${bld}Configuration:${rst}
     cfg | config (show|edit|reload)  Display, edit, or reload CSM configs
 
 ${bld}Secrets:${rst}
-    secret [ls|new|rm] <name>   Create, list, or remove Docker secrets (swarm required)
+    secret <name>               Create a Docker secret (swarm required)
+    secret create | new <name>  Explicitly create a Docker secret
+    secret ls                   List all Docker secrets
+    secret rm <name>            Remove a Docker secret and its backup file
 
 ${bld}Options:${rst}
     -a | --aliases              Print shell aliases to eval in your shell rc
     -h | --help                 Show this help
     -v | --version              Show version
-    --upgrade                   Re-run the installer to upgrade csm (requires sudo)
+    --upgrade                   Re-run the installer to upgrade csm (sudo for system installs)
 
 ${bld}ls flags:${rst}
     -p | --ports                Show port mappings (requires port lookups)

@@ -18,12 +18,13 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.5.5"
+csm_version="0.6.0"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
 csm_debug="${CSM_DEBUG:-0}"
 forced_mode=0
+system_mode=0
 remove_mode=0
 update_mode=0
 
@@ -50,6 +51,7 @@ fi
 var_defaults() {
     CSM_VERSION="${csm_version:-${CSM_VERSION:-undefined}}"
     CSM_REPO_PATH="${CSM_REPO_PATH:-${script_path}}"
+    CSM_SYSTEM_INSTALL="${CSM_SYSTEM_INSTALL:-${system_mode:-0}}"
 
     # Container runtime (docker or podman, leave blank to choose during installation)
     CSM_RUNTIME="${CSM_RUNTIME:-docker}"
@@ -58,8 +60,12 @@ var_defaults() {
     CSM_GID="${CSM_GID:-2000}"
     CSM_UID="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
 
-    # Root directory for all stack files
-    CSM_DIR="${CSM_DIR:-/srv/stacks}"
+    # Root directory for all stack files — default depends on install mode
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        CSM_DIR="${CSM_DIR:-${HOME}/stacks}"
+    else
+        CSM_DIR="${CSM_DIR:-/srv/stacks}"
+    fi
     CSM_BACKUPS="${CSM_DIR}/.backups"
     CSM_CONFIGS="${CSM_DIR}/.configs"
     CSM_SECRETS="${CSM_DIR}/.secrets"
@@ -129,8 +135,8 @@ elif _check_cmd sudo; then
     var_sudo="sudo"
     running_as_root=false
 else
-    printf "This installer requires root or sudo. Neither is available."
-    exit 1
+    var_sudo=""
+    running_as_root=false
 fi
 
 # =============================================================================
@@ -274,7 +280,7 @@ _write_value() {
         [[ -n "$val" ]] && echo "${var}=${val}" >>"$temp_file" && ((written++))
     done
     cp "$temp_file" "$file_path"
-    chown "${csm_uid}:${csm_gid}" "$file_path"
+    [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$file_path"
     chmod "$mode_conf" "$file_path"
     rm -f "$temp_file"
     _log INFO "Wrote ${written} values to ${file_path}"
@@ -295,6 +301,7 @@ _vars_setup() {
     csm_var_order=(
         CSM_VERSION
         CSM_REPO_PATH
+        CSM_SYSTEM_INSTALL
         CSM_RUNTIME
         CSM_GID
         CSM_UID
@@ -337,6 +344,11 @@ _vars_setup() {
         _log STEP "No ${CSM_CONF_FILE} found, using defaults"
     fi
 
+    # Let user.conf set system_mode when not already forced via CLI flag
+    if [[ "$system_mode" == 0 ]] && [[ "${CSM_SYSTEM_INSTALL:-0}" == 1 ]]; then
+        system_mode=1
+    fi
+
     # Basic validation of loaded values
     if ! [[ "${CSM_BACKUP_MAX_AGE}" =~ ^[0-9]+$ ]]; then
         _log STEP "Invalid CSM_BACKUP_MAX_AGE: '${CSM_BACKUP_MAX_AGE}', using default"
@@ -354,10 +366,16 @@ _vars_setup() {
         _log STEP "Invalid CSM_TEMPLATE_UPDATE_INTERVAL: '${CSM_TEMPLATE_UPDATE_INTERVAL}', using default"
         CSM_TEMPLATE_UPDATE_INTERVAL="7"
     fi
-    # Validate CSM_DIR: must be absolute and not in script directory
+    # Validate CSM_DIR: must be absolute and not inside the script directory
     if [[ -n "${CSM_DIR}" && ("${CSM_DIR}" != /* || "${CSM_DIR}" == "${script_path}"* || "${CSM_DIR}" == *"${script_file}"*) ]]; then
-        _log STEP "Invalid CSM_DIR: '${CSM_DIR}', using default: '/srv/stacks'"
-        CSM_DIR="/srv/stacks"
+        local _default_dir
+        if [[ "${system_mode:-0}" == 0 ]]; then
+            _default_dir="${HOME}/stacks"
+        else
+            _default_dir="/srv/stacks"
+        fi
+        _log STEP "Invalid CSM_DIR: '${CSM_DIR}', using default: '${_default_dir}'"
+        CSM_DIR="$_default_dir"
     fi
 
     # Map CSM_* to internal csm_* variables (with variable expansion)
@@ -376,10 +394,9 @@ _vars_setup() {
     csm_owner="${SUDO_USER:-$(id -un)}"
     csm_group="${CSM_GROUP:-docker}"   # default, overridden after runtime detection
 
-    # After the Bash guard
+    # Set fixed values as readonly globals (mode bits and home symlink never change)
     declare -gA readonly_list=(
         [csm_link]="${HOME}/stacks"
-        [bin_link]="/usr/local/bin/csm"
         [mode_auth]="600"
         [mode_conf]="660"
         [mode_exec]="770"
@@ -389,6 +406,13 @@ _vars_setup() {
             declare -gr "$var"="${readonly_list[$var]}"
         fi
     done
+
+    # bin_link depends on install mode — set as a regular global (not readonly)
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        bin_link="${HOME}/.local/bin/csm"
+    else
+        bin_link="/usr/local/bin/csm"
+    fi
     _log STEP "_vars_setup complete: runtime=${csm_runtime}, dir=${csm_dir}"
 }
 
@@ -420,7 +444,7 @@ _user_input() {
         for var in "${csm_var_order[@]}"; do
             echo "${var}=${!var}" >> "$user_conf"
         done
-        chown "${csm_uid}:${csm_gid}" "$user_conf"
+        [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$user_conf"
         chmod "$mode_conf" "$user_conf"
         _log STEP "Created ${CSM_CONF_FILE} with current values"
     fi
@@ -762,6 +786,10 @@ _check_service() {
 # =============================================================================
 
 _create_group() {
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        _log STEP "_create_group: skipped for local install"
+        return 0
+    fi
     _log STEP "_create_group: checking if group '$csm_group' (GID ${csm_gid}) exists..."
 
     if [[ -z "${csm_gid}" ]]; then
@@ -826,6 +854,10 @@ _install_dir() {
         _log STEP "_install_dir: creating $tgt (mode=$mode)"
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would create directory '$tgt' (mode=$mode)"
+        elif [[ "${system_mode:-0}" == 0 ]]; then
+            mkdir -p "$tgt"
+            chmod "$mode" "$tgt"
+            _log STEP "Created: $tgt"
         else
             $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" -d "$tgt"
             _log STEP "Created: $tgt"
@@ -843,15 +875,17 @@ _install_file() {
     else
         if [[ -f "$src" ]]; then
             _log STEP "_install_file: installing $tgt (mode=$mode)"
-            case "$flag" in
-                -f | --force)
-                    # Overwrite target file, "-p" (preserve timestamps)
-                    $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" -p "$src" "$dest/"
-                    ;;
-                *)
-                    # Only copy if changed, "-C"
-                    $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" -C "$src" "$dest/"
-            esac
+            if [[ "${system_mode:-0}" == 0 ]]; then
+                case "$flag" in
+                    -f | --force) install -m "$mode" -p "$src" "$dest/" ;;
+                    *)            install -m "$mode" -C "$src" "$dest/" ;;
+                esac
+            else
+                case "$flag" in
+                    -f | --force) $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" -p "$src" "$dest/" ;;
+                    *)            $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" -C "$src" "$dest/" ;;
+                esac
+            fi
             _log STEP "Installed: $tgt → $dest"
         else
             _log WARN "Source file missing: $src"
@@ -869,9 +903,11 @@ _setup_folders() {
     # Set secrets directory to more restrictive permissions
     if [[ -d "$CSM_SECRETS" ]]; then
         if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would set secrets directory to mode 700"
+            _log INFO "Would set secrets directory to mode $mode_auth"
+        elif [[ "${system_mode:-0}" == 0 ]]; then
+            chmod "$mode_auth" "$CSM_SECRETS"
         else
-            $var_sudo chmod $mode_auth "$CSM_SECRETS"
+            $var_sudo chmod "$mode_auth" "$CSM_SECRETS"
         fi
     fi
 }
@@ -901,7 +937,7 @@ _setup_files() {
             for var in "${csm_var_order[@]}"; do
                 echo "${var}=${!var}" >> "$user_conf"
             done
-            chown "${csm_uid}:${csm_gid}" "$user_conf"
+            [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$user_conf"
             chmod "$mode_conf" "$user_conf"
             _log STEP "Created user.conf with current values"
         fi
@@ -960,13 +996,22 @@ _setup_network() {
 
 _setup_symlinks() {
     _log STEP "_setup_symlinks: checking and creating symlinks"
-    local links=(
-        "${HOME}/stacks:${csm_dir}"
-        "/usr/local/bin/csm:${csm_configs}/${CSM_CORE_FILE}"
-    )
+
+    # In local mode, CSM_DIR IS $HOME/stacks — no home convenience symlink needed.
+    # In system mode, add a csm_link shortcut ($HOME/stacks → /srv/stacks).
+    local links=()
+    [[ "${system_mode:-0}" == 1 ]] && links+=("${csm_link}:${csm_dir}")
+    links+=("${bin_link}:${csm_configs}/${CSM_CORE_FILE}")
+
+    # Ensure the bin directory exists for local installs
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        mkdir -p "$(dirname "$bin_link")"
+    fi
 
     for link_spec in "${links[@]}"; do
         local source="${link_spec%:*}" target="${link_spec#*:}"
+        local needs_sudo=0
+        [[ "${system_mode:-0}" == 1 && "$source" == /usr/local/bin/* ]] && needs_sudo=1
 
         if [[ -L "$source" ]]; then
             if [[ "$(readlink -f "$source")" != "$(readlink -f "$target")" ]]; then
@@ -974,8 +1019,8 @@ _setup_symlinks() {
                 if [[ "$dry_run" == 1 ]]; then
                     _log INFO "Would correct symlink: $source -> $target"
                 else
-                    [[ "$source" == /usr/local/bin/* ]] && $var_sudo rm -f "$source" || rm -f "$source"
-                    [[ "$source" == /usr/local/bin/* ]] && $var_sudo ln -sf "$target" "$source" || ln -sf "$target" "$source"
+                    [[ "$needs_sudo" == 1 ]] && $var_sudo rm -f "$source" || rm -f "$source"
+                    [[ "$needs_sudo" == 1 ]] && $var_sudo ln -sf "$target" "$source" || ln -sf "$target" "$source"
                     _log STEP "Corrected symlink: $source"
                 fi
             fi
@@ -983,7 +1028,7 @@ _setup_symlinks() {
             if [[ "$dry_run" == 1 ]]; then
                 _log INFO "Would create symlink: $source -> $target"
             else
-                [[ "$source" == /usr/local/bin/* ]] && $var_sudo ln -sf "$target" "$source" || ln -sf "$target" "$source"
+                [[ "$needs_sudo" == 1 ]] && $var_sudo ln -sf "$target" "$source" || ln -sf "$target" "$source"
                 _log STEP "Created symlink: $source"
             fi
         fi
@@ -991,6 +1036,10 @@ _setup_symlinks() {
 }
 
 _verify_ownership() {
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        _log STEP "_verify_ownership: skipped for local install"
+        return 0
+    fi
     _log STEP "_verify_ownership: checking current ownership of ${csm_dir}..."
     local current_group current_perms owner
 
@@ -1045,6 +1094,9 @@ _remove_csm() {
     if [[ -L "$bin_link" ]]; then
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would remove binary symlink: $bin_link"
+        elif [[ "${system_mode:-0}" == 0 ]]; then
+            _log STEP "Removing binary symlink: $bin_link"
+            rm -f "$bin_link"
         else
             _log STEP "Removing binary symlink: $bin_link"
             $var_sudo rm -f "$bin_link"
@@ -1053,16 +1105,21 @@ _remove_csm() {
         _log STEP "Binary symlink $bin_link does not exist"
     fi
 
-    if [[ -L "$csm_link" ]]; then
-        if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would remove home symlink: $csm_link"
+    if [[ "${system_mode:-0}" == 1 ]]; then
+        if [[ -L "$csm_link" ]]; then
+            if [[ "$dry_run" == 1 ]]; then
+                _log INFO "Would remove home symlink: $csm_link"
+            else
+                _log STEP "Removing home directory symlink: $csm_link"
+                rm -f "$csm_link"
+            fi
         else
-            _log STEP "Removing home directory symlink: $csm_link"
-            rm -f "$csm_link"
+            _log STEP "Home symlink $csm_link does not exist"
         fi
-    else
-        _log STEP "Home symlink $csm_link does not exist"
     fi
+
+    local _rm
+    [[ "${system_mode:-0}" == 0 ]] && _rm="rm" || _rm="$var_sudo rm"
 
     # Remove Core Engine Files
     if [[ -f "${csm_configs}/${CSM_CORE_FILE}" ]]; then
@@ -1070,7 +1127,7 @@ _remove_csm() {
             _log INFO "Would remove: ${csm_configs}/${CSM_CORE_FILE}"
         else
             _log STEP "Removing core script: ${csm_configs}/${CSM_CORE_FILE}"
-            $var_sudo rm -f "${csm_configs}/${CSM_CORE_FILE}"
+            $_rm -f "${csm_configs}/${CSM_CORE_FILE}"
         fi
     else
         _log STEP "File ${csm_configs}/${CSM_CORE_FILE} does not exist"
@@ -1087,7 +1144,7 @@ _remove_csm() {
                     _log INFO "Would remove: $filename"
                 else
                     _log STEP "Removing: $filename"
-                    $var_sudo rm -f "$filename"
+                    $_rm -f "$filename"
                 fi
             fi
         done
@@ -1098,7 +1155,7 @@ _remove_csm() {
                 _log INFO "Would remove: $user_conf"
             else
                 _log STEP "Removing: $user_conf"
-                $var_sudo rm -f "$user_conf"
+                $_rm -f "$user_conf"
             fi
         fi
     fi
@@ -1152,8 +1209,13 @@ _update_csm() {
 
             # Force-refresh symlinks during update
             _log STEP "Ensuring symlinks point to updated csm.sh"
-            $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
-            ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$csm_link"
+            if [[ "${system_mode:-0}" == 0 ]]; then
+                mkdir -p "$(dirname "$bin_link")"
+                ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+            else
+                $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+                ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$csm_link"
+            fi
 
             did_update=true
         fi
@@ -1206,14 +1268,20 @@ _install_csm() {
     _log PASS "CSM installation complete!"
     echo ""
     _log INFO "Next steps:"
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        _log INFO "  0. Ensure ~/.local/bin is in your PATH:"
+        _log INFO "       echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc  # or ~/.zshrc"
+    fi
     _log INFO "  1. Edit user.conf      : csm cfg edit"
     _log INFO "  2. View your stacks    : csm list"
     _log INFO "  3. Show commands list  : csm --help"
-    # Check if the invoking user is in the container group (for logout reminder)
-    local check_user="${SUDO_USER:-$USER}"
-    if ! groups "$check_user" 2>/dev/null | grep -qw "$csm_group"; then
-        echo
-        _log WARN "Remember to log out and back in so your $csm_group group membership takes effect."
+    # Logout reminder only applies to system installs (group membership)
+    if [[ "${system_mode:-0}" == 1 ]]; then
+        local check_user="${SUDO_USER:-$USER}"
+        if ! groups "$check_user" 2>/dev/null | grep -qw "$csm_group"; then
+            echo
+            _log WARN "Remember to log out and back in so your $csm_group group membership takes effect."
+        fi
     fi
 }
 
@@ -1234,18 +1302,22 @@ ${bld}Options:${rst}
     -d | --dry-run      Dry run mode: show what would be done without making changes.
     -f | --force        Overwrite script and config files without confirmation.
     -h | --help         Show this help message.
-    -u | --remove       Remove all CSM scripts and unmodified config files.
+    -s | --system       System install: use /srv/stacks and /usr/local/bin (requires sudo).
+    -r | --remove       Remove all CSM scripts and unmodified config files.
     -u | --update       Update the CSM core script to the latest version.
     -v | --version      Show installer version.
 
 ${bld}Usage:${rst}
     cd ${script_path}
     Then run the below example commands:
-    ./${script_file} -f          # Force install, skip prompts
+    ./${script_file} -f          # Force local install, skip prompts
+    ./${script_file} -s          # System install (requires sudo)
+    ./${script_file} -fs         # Force system install, skip prompts
     ./${script_file} -d          # Dry run to see what would happen
     ./${script_file} -fdb        # Force install, dry-run, debug
     ./${script_file} --remove    # Remove CSM
     ./${script_file} --update    # Update CSM core script
+    ./${script_file} -fu         # Force update CSM core script, skip prompts
 
 ${bld}Container Stack Manager Installer version:${rst} ${mgn}${CSM_VERSION}${rst}
 EOF
@@ -1281,7 +1353,7 @@ main() {
 
     # Parse arguments
     local opts
-    opts=$(getopt -o bdfhruvx -l debug,dry-run,force,help,remove,update,version -n "$0" -- "$@") || {
+    opts=$(getopt -o bdfhsruvx -l debug,dry-run,force,help,system,remove,update,version -n "$0" -- "$@") || {
         show_help
         exit 1
     }
@@ -1306,6 +1378,10 @@ main() {
                 show_help
                 exit 0
                 ;;
+            -s|--system)
+                system_mode=1
+                shift
+                ;;
             -r|-x|--remove)
                 remove_mode=1
                 shift
@@ -1325,6 +1401,12 @@ main() {
                 ;;
         esac
     done
+
+    # For system installs, require root or sudo
+    if [[ "$system_mode" == 1 ]] && [[ "$running_as_root" == false ]] && [[ -z "$var_sudo" ]]; then
+        _log FAIL "System install requires root or sudo. Use -s/--system only when you need a system-wide install."
+        exit 1
+    fi
 
     # Trigger install, update, or uninstall
     if [[ "$remove_mode" == 1 ]]; then
