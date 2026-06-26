@@ -391,9 +391,13 @@ _vars_setup() {
     csm_owner="${SUDO_USER:-$(id -un)}"
     csm_group="${CSM_GROUP:-docker}"   # default, overridden after runtime detection
 
+    # Resolve the invoking user's real home dir (sudo sets $HOME to /root)
+    local user_home
+    user_home="$(getent passwd "$csm_owner" | cut -d: -f6)"
+
     # Set fixed values as readonly globals (mode bits and home symlink never change)
     declare -gA readonly_list=(
-        [csm_link]="${HOME}/stacks"
+        [csm_link]="${user_home}/stacks"
         [mode_auth]="600"
         [mode_conf]="660"
         [mode_dirs]="700"
@@ -407,7 +411,7 @@ _vars_setup() {
 
     # bin_link depends on install mode — set as a regular global (not readonly)
     if [[ "${system_mode:-0}" == 0 ]]; then
-        bin_link="${HOME}/.local/bin/csm"
+        bin_link="${user_home}/.local/bin/csm"
     else
         bin_link="/usr/local/bin/csm"
     fi
