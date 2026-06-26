@@ -18,7 +18,7 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.6.0"
+csm_version="0.6.1"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -1207,18 +1207,19 @@ _update_csm() {
             _log STEP "Installing updated csm.sh"
             _install_file "${script_path}/${CSM_CORE_FILE}" "${csm_configs}" "$mode_exec" --force
 
-            # Force-refresh symlinks during update
-            _log STEP "Ensuring symlinks point to updated csm.sh"
-            if [[ "${system_mode:-0}" == 0 ]]; then
-                mkdir -p "$(dirname "$bin_link")"
-                ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
-            else
-                $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
-                ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$csm_link"
-            fi
-
             did_update=true
         fi
+    fi
+
+    # Always refresh symlinks — ensures bin_link points to the right csm.sh
+    # regardless of whether the script file was replaced
+    _log STEP "Ensuring symlinks point to csm.sh"
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        mkdir -p "$(dirname "$bin_link")"
+        ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+    else
+        $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+        ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$csm_link"
     fi
 
     # Update CSM_VERSION in user.conf ONLY if script was replaced
