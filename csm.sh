@@ -43,7 +43,7 @@ set -euo pipefail
 # =============================================================================
 # INITIAL VARIABLE DEFINITIONS
 # =============================================================================
-readonly script_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+readonly script_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
 
 csm_debug="${CSM_DEBUG:-0}"     # set to "1" to display debug step messages
 csm_cmd=""      # set by _detect_runtime
@@ -55,6 +55,7 @@ swarm_stacks="" # populated lazily by _get_swarm_stacks / _ensure_csm_state
 # Permission modes (symbolic form — compatible with GNU and BSD install)
 readonly mode_exec="770"   # executables:  rwxrwx---
 readonly mode_conf="660"   # config files: rw-rw----
+readonly mode_dirs="700"   # private dirs: rwx------
 readonly mode_auth="600"   # secret files: rw-------
 
 # =============================================================================
@@ -87,20 +88,36 @@ _color_setup() {
 }
 
 _log() {
-    local level="${1:-INFO}" message="${2:-}"
-    local color
+    local level message original_level color prefix ts
+    level="${1:-INFO}"
+    shift || true
+    original_level="$level"
+    level="${level^^}"
+    message="${*:-}"
+    color=""
+    prefix=""
+    ts=""
+
+    if [[ "${dry_run:-0}" == "1" ]]; then prefix="[DRY-RUN] "; fi
+
+    if [[ "${csm_debug:-0}" == "1" ]]; then printf -v ts '[%(%Y-%m-%d %H:%M:%S)T] ' -1; fi
+
     case "$level" in
         EXIT|FAIL)  color="${red}" ;;
         INFO)       color="${cyn}" ;;
         PASS)       color="${grn}" ;;
-        STEP)       color="${mgn}"; if [[ "${csm_debug:-0}" == "0" ]]; then return 0; fi ;;
+        STEP)       color="${mgn}"; [[ "${csm_debug:-0}" == "0" ]] && return 0 ;;
         WARN)       color="${ylw}" ;;
-        *)          color="${ylw}"; level="WARN"
-                    message="[Unknown log type: '${level}'] $message"
+        *)          color="${ylw}"
+                    message="[Unknown log type: '${original_level}'] ${message}"
+                    level="WARN"
                     ;;
     esac
-    printf "%s %-4s >> %s%s\n" "${color}${bld}" "${level}" "${message}" "${rst}" >&2
-    if [[ "$level" == "EXIT" ]]; then exit 1; fi
+
+    printf " %s%s%s%-4s >> %s%s%s %s%s<<%s\n" \
+        "${color}" "${bld}" "${prefix}" "${level}" "${rst}" "${ts}" "${message}" "${color}" "${bld}" "${rst}" >&2
+
+    [[ "$level" == "EXIT" ]] && exit 1 || return 0
 }
 
 _detect_os() {
@@ -446,11 +463,11 @@ _ensure_perms() {
             return 0
         fi
 
-        # Fast correction (much quicker than per-file -exec \;)
-        chmod -R 770 "$target" 2>/dev/null || true
+        # Apply permissions, excluding .secrets (which uses 700, not 2770)
         find "$target" -type f -exec chmod 660 {} + 2>/dev/null || true
-        find "$target" -type d -exec chmod 2770 {} + 2>/dev/null || true
-        find "$target" -type d -exec chmod g+s {} + 2>/dev/null || true
+        find "$target" -type d ! -name '.secrets' -exec chmod 2770 {} + 2>/dev/null || true
+        find "$target" -type d ! -name '.secrets' -exec chmod g+s {} + 2>/dev/null || true
+        [[ -d "${target}/.secrets" ]] && chmod 700 "${target}/.secrets" 2>/dev/null || true
 
         _log PASS "Permissions corrected on $target"
     else
@@ -459,7 +476,7 @@ _ensure_perms() {
 }
 
 _require_name() {
-    if [[ ! -n "${1:-}" ]]; then _log EXIT "Stack name is required."; fi
+    if [[ -z "${1:-}" ]]; then _log EXIT "Stack name is required."; fi
     _log STEP "_require_name: ${1:-}"
     echo "${1:-}"
 }
@@ -500,7 +517,7 @@ _detect_scope() {
     # Podman has no swarm — always local
     if [[ "$csm_cmd" == "podman" ]]; then
         _log STEP "_detect_scope: podman -> local"; scope="local"
-        return 0 # Changed from return to return 0
+        return 0
     fi
 
     # Explicit marker files override auto-detect
@@ -560,7 +577,7 @@ stack_create() {
     fi
 
     temp_compose="$csm_configs/${target_scope}.yml"
-    temp_env="$csm_configs/.${target_scope}.env"
+    temp_env="$csm_configs/${target_scope}.env"
 
     _log STEP "stack_create: name=$stack_name, dir=$stack_dir, scope=$target_scope"
     if [[ -d "$stack_dir" ]]; then _log EXIT "Stack '$stack_name' already exists at $stack_dir"; fi
@@ -580,7 +597,7 @@ stack_create() {
     )
     for app_name in "${reverse_proxy_list[@]}"; do
         if [[ "${stack_name}" == "${app_name}" ]]; then
-            install -o "$csm_uid" -g "$csm_gid" -m "$mode_auth" -d "$stack_dir"/certs
+            install -o "$csm_uid" -g "$csm_gid" -m "$mode_dirs" -d "$stack_dir"/certs
         fi
     done
 
@@ -590,7 +607,8 @@ stack_create() {
         install -o "$csm_uid" -g "$csm_gid" -m "$mode_conf" "$temp_compose" "$stack_dir/compose.yml"
 
         # Inject the dynamic network name into the static template
-        sed -i "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"
+        sed -i.bak "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"
+        rm -f "$stack_dir/compose.yml.bak"
     else
         _log WARN "Template not found: $temp_compose. Falling back to internal boilerplate."
         cat > "${stack_dir}/compose.yml" <<EOF
@@ -636,12 +654,12 @@ stack_rename() {
 
     if [[ -d "$new_dir" ]]; then
         _log EXIT "Stack '$new_name' already exists at $new_dir"
-        return 1
     fi
-    if [[ -d "$old_dir" ]]; then
-        mv "$old_dir" "$new_dir"
-        _log PASS "Stack '$old_name' renamed to '$new_name'."
+    if [[ ! -d "$old_dir" ]]; then
+        _log EXIT "Stack '$old_name' not found at $old_dir"
     fi
+    mv "$old_dir" "$new_dir"
+    _log PASS "Stack '$old_name' renamed to '$new_name'."
 }
 
 stack_edit() {
@@ -904,8 +922,8 @@ _safe_secret() {
     fi
     rc=$?
 
+    (( rc == 0 )) || { umask "$old_umask"; return "$rc"; }
     umask "$old_umask" || return 1
-    (( rc == 0 )) || return "$rc"
 
     chmod 600 "$secret_file"
 }
@@ -973,7 +991,7 @@ secret_create() {
         _log EXIT "Failed to read secret value."
     fi
     printf '\n' >&2
-    if [[ ! -n "$value" ]]; then _log EXIT "Secret value is required."; fi
+    if [[ -z "$value" ]]; then _log EXIT "Secret value is required."; fi
 
     _safe_secret "$secret_file" "$value" || {
         rm -f "$secret_file"
@@ -1056,12 +1074,12 @@ stack_info() {
     case "$action" in
         verify)
             case "$scope" in
-                local) _compose_config $file ;;
+                local) _compose_config "$file" ;;
                 swarm)
                     if _get_swarm_stacks | grep -qw "$stack_name"; then
                         _log PASS "Stack '$stack_name' is deployed (config validated during deployment)."
                     else
-                        _compose_config
+                        _compose_config "$file"
                     fi
                     ;;
             esac
@@ -1135,10 +1153,9 @@ _compose_config () {
 
 _format_tabular_data() {
     local header="$1"
-    local data_command="$2"
     # Convert \t sequences in header to actual tabs for column alignment
     local header_with_tabs="${header//\\t/$'\t'}"
-    { printf "%s\n" "$header_with_tabs"; eval "$data_command"; } | column -ts $'\t' | sed -E "
+    { printf "%s\n" "$header_with_tabs"; cat; } | column -ts $'\t' | sed -E "
         1 s/^.*$/${bld}&${rst}/                     # Bold Header
         2,\$ {
             s/\b(running)\b/${grn}&${rst}/g         # Color 'running' Green
@@ -1230,7 +1247,7 @@ stack_list() {
             stack_dir="${csm_dir}/${dir_name}"
 
             # Determine scope
-            if [[ -f "${stack_dir}/.swarm" ]] || [[ "$swarm_active" == "true" ]] && grep -qw "$dir_name" <<< "$swarm_stacks"; then
+            if [[ -f "${stack_dir}/.swarm" ]] || { [[ "$swarm_active" == "true" ]] && grep -qw "$dir_name" <<< "$swarm_stacks"; }; then
                 scope="swarm"
             else
                 scope="local"
@@ -1276,12 +1293,14 @@ stack_list() {
             local all_projects=""
             all_projects="$(
                 {
-                    $csm_cmd compose ls --all --format json 2>/dev/null |
-                    jq -r '.[]?.Name // empty' 2>/dev/null
-                } || {
-                    $csm_cmd compose ls --format 'table {{.Name}}' 2>/dev/null | tail -n +2
-                }
-            )" | tr '\n' ' '
+                    {
+                        $csm_cmd compose ls --all --format json 2>/dev/null |
+                        jq -r '.[]?.Name // empty' 2>/dev/null
+                    } || {
+                        $csm_cmd compose ls --format 'table {{.Name}}' 2>/dev/null | tail -n +2
+                    }
+                } | tr '\n' ' '
+            )"
 
             for proj in $all_projects; do
                 if [[ " ${valid_stacks[*]} " != *" $proj "* ]]; then
@@ -1301,7 +1320,7 @@ stack_list() {
         fi
 
         # Format as table
-        _format_tabular_data "$header"  "printf '%s' \"$data\""
+        printf '%s' "$data" | _format_tabular_data "$header"
     else
         _log WARN "No valid stacks found in $csm_dir"
     fi
@@ -1313,7 +1332,7 @@ stack_list() {
             empty_data+="missing"$'\t'"${csm_dir}/${dir_name}"$'\n'
         done
         _log WARN "Stack folder(s) missing a compose file:"
-        _format_tabular_data "STATUS\tDIRECTORY" "printf '%s' \"$empty_data\""
+        printf '%s' "$empty_data" | _format_tabular_data "STATUS\tDIRECTORY"
     fi
 }
 
@@ -1340,13 +1359,15 @@ stack_ps() {
     fi
 
     # All containers
-    _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS" \
-        '"$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" | sort -k2,2 | awk '\''BEGIN { FS="\t"; OFS="\t" } {
+    "$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" \
+        | sort -k2,2 \
+        | awk 'BEGIN { FS="\t"; OFS="\t" } {
             gsub(/0\.0\.0\.0:/, "", $4)
             gsub(/, *\[::\]:[^ ]*/, "", $4)
             gsub(/\*:/, "", $4)
             print $1, $2, $3, $4
-        }'\'
+        }' \
+        | _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS"
 
     # # TODO: Needs testing; while loops are slower than `sed` but more portable.
     # while IFS=$'\t' read -r id name status ports; do
@@ -1393,7 +1414,9 @@ net_info() {
             "$csm_cmd" network inspect "$target"
             ;;
         l|ls|list|"")
-            _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID" '"$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" | sort'
+            "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
+                | sort \
+                | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
             ;;
         *)
                 _log FAIL "Unknown net action: $action"
@@ -1494,11 +1517,11 @@ ipvpn() { echo "Container IP: \$(${csm_cmd} container exec -it "\${1}" curl -fsS
 # Create encryption key
 genkey() { openssl rand -hex \${1:-32}; }
 wtup() {
-    [[ -z \$1 ]] || echo "Usage: ctupdate <container-name>"; return 0
-    $csm_cmd run --rm --name "\$1-update" -v /var/run/$csm_cmd.sock:/var/run/$csm_cmd.sock ghcr.io/nicholas-fedor/watchtower --run-once "\$1";
+    [[ -n \$1 ]] || { echo "Usage: wtup <container-name>"; return 1; }
+    $csm_cmd run --rm --name "\$1-update" -v /var/run/$csm_cmd.sock:/var/run/$csm_cmd.sock ghcr.io/nicholas-fedor/watchtower --run-once "\$1"
 }
 # cd into stacks directory or a specific stack
-function cds { cd "${csm_dir}${1:+/$1}"; }ss
+function cds { cd "${csm_dir}${1:+/$1}"; }
 ALIAS
 }
 
