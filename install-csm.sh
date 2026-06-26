@@ -18,7 +18,7 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.6.1"
+csm_version="0.6.2"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -248,7 +248,7 @@ _sanitize_input() {
     input="${input//\`/}"    # Remove backticks
     input="${input//|/}"     # Remove pipes (sed delimiter)
     input="${input//\\/}"    # Remove backslashes
-    echo "$input"
+    printf '%s\n' "$input"
 }
 
 _parse_value() {
@@ -258,32 +258,29 @@ _parse_value() {
     val="${val%"${val##*[![:space:]]}"}"  # Trim trailing spaces
     # Strip surrounding double quotes if present
     if [[ $val =~ ^\".*\"$ ]]; then val="${val:1:-1}"; fi
-    echo "$val"
+    printf '%s\n' "$val"
 }
 
-_write_value() {
+_write_conf() {
     local file_path="$1"
-    local -n vars_array="$2"  # nameref to the associative array
-    _log STEP "_write_value: file_path: $file_path | vars_array: $_vars_array"
 
     if [[ "$dry_run" == 1 ]]; then
-        _log INFO "Would write variables to ${file_path}"
+        _log INFO "Would write ${#csm_var_order[@]} variables to ${file_path}"
         return 0
     fi
 
     mkdir -p "$(dirname "$file_path")"
     local temp_file
     temp_file=$(mktemp)
-    local written=0
-    for var in "${!vars_array[@]}"; do
-        local val="${vars_array[$var]}"
-        [[ -n "$val" ]] && echo "${var}=${val}" >>"$temp_file" && ((written++))
+    local var
+    for var in "${csm_var_order[@]}"; do
+        printf '%s="%s"\n' "$var" "${!var}" >> "$temp_file"
     done
     cp "$temp_file" "$file_path"
+    rm -f "$temp_file"
     [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$file_path"
     chmod "$mode_conf" "$file_path"
-    rm -f "$temp_file"
-    _log INFO "Wrote ${written} values to ${file_path}"
+    _log STEP "_write_conf: wrote ${#csm_var_order[@]} values to ${file_path}"
 }
 
 # =============================================================================
@@ -384,10 +381,10 @@ _vars_setup() {
     csm_gid="${CSM_GID:-2000}"
     csm_uid="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
     csm_dir="${CSM_DIR:-/srv/stacks}"
-    csm_backups="$(eval echo "${CSM_BACKUPS}")"
-    csm_configs="$(eval echo "${CSM_CONFIGS}")"
-    csm_secrets="$(eval echo "${CSM_SECRETS}")"
-    csm_templates="$(eval echo "${CSM_TEMPLATES}")"
+    csm_backups="${CSM_BACKUPS}"
+    csm_configs="${CSM_CONFIGS}"
+    csm_secrets="${CSM_SECRETS}"
+    csm_templates="${CSM_TEMPLATES}"
     csm_network="${CSM_NET_NAME:-csm_network}"
 
     # Owner/group setup (runtime-dependent, so after sourcing)
@@ -442,41 +439,32 @@ _user_input() {
     else
         _log STEP "Creating ${CSM_CONF_FILE} with current values"
         mkdir -p "$(dirname "$user_conf")"
-        for var in "${csm_var_order[@]}"; do
-            echo "${var}=${!var}" >> "$user_conf"
-        done
-        [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$user_conf"
-        chmod "$mode_conf" "$user_conf"
+        _write_conf "$user_conf"
         _log STEP "Created ${CSM_CONF_FILE} with current values"
     fi
 
     if [[ "$user_conf_existed" == true ]] && _confirm_no "Reset all values to defaults?"; then
         _log STEP "_user_input: resetting to defaults"
         var_defaults
-        # Write defaults to ${CSM_CONF_FILE}
-        : > "$user_conf"
-        for var in "${csm_var_order[@]}"; do
-            echo "${var}=${!var}" >> "$user_conf"
-        done
+        _write_conf "$user_conf"
         _log STEP "All values reset to defaults"
     fi
 
-    # Prompt for blank configuration values
+    # Prompt for blank required configuration values
     _log STEP "Checking for blank configuration values..."
     for var in "${csm_var_prompt[@]}"; do
         if [[ -z "${!var}" ]]; then
-            cur=""
-            while read -r -p "Required variable \'${var}\' is blank, enter a value: " new; do
-                case "${new}" in
-                    "") echo -e " > invalid input <"; return 1 ;;
-                    *) return 0 ;;
-                esac
+            local new=""
+            while true; do
+                read -r -p "Required variable '${var}' is blank, enter a value: " new
+                if [[ -n "$new" ]]; then
+                    new="$(_sanitize_input "$new")"
+                    declare "$var=$new"
+                    _log STEP "Set ${var}=${new}"
+                    break
+                fi
+                _log WARN "Value cannot be empty."
             done
-
-            if [[ -n "$new" ]]; then new="$(_sanitize_input "$new")"
-            elif [[ -n "$cur" ]]; then new="$cur"
-            fi
-            if [[ -n "$new" ]]; then declare "$var=$new"; _log STEP "Set ${var}=${new}"; fi
         fi
     done
 
@@ -500,10 +488,7 @@ _user_input() {
     fi
 
     # Write all CSM_* variables to ${CSM_CONF_FILE}
-    : > "$user_conf"
-    for var in "${csm_var_order[@]}"; do
-        echo "${var}=${!var}" >> "$user_conf"
-    done
+    _write_conf "$user_conf"
 }
 
 # =============================================================================
@@ -533,6 +518,7 @@ _exec_cmd() {
 }
 
 _install_pkg() {
+    if [[ "$dry_run" == 1 ]]; then _log INFO "Would install packages: $*"; return 0; fi
     if [[ -z "${pkg_mgr:-}" ]]; then _log WARN "No pkg manager - skipping: $*"; return 0; fi
     _log STEP "_install_pkg: using $pkg_mgr to install: $*"
     case "$pkg_mgr" in
@@ -660,7 +646,7 @@ _configure_swarm() {
             _log STEP "_configure_swarm: Swarm mode selected."
 
             # Check if already in a swarm
-            if [[ $(_detect_swarm) ]]; then
+            if _detect_swarm; then
                 _log PASS "Docker is already active in Swarm mode."
                 return 0
             fi
@@ -794,7 +780,7 @@ _create_group() {
     _log STEP "_create_group: checking if group '$csm_group' (GID ${csm_gid}) exists..."
 
     if [[ -z "${csm_gid}" ]]; then
-        _log ERROR "Group ID not set, please set 'csm_id' variable and rerun installer."
+        _log EXIT "Group ID not set; set CSM_GID and rerun installer."
     fi
 
     if [[ "$dry_run" == 1 ]]; then
@@ -851,24 +837,33 @@ _create_group() {
 
 _install_dir() {
     local tgt="${1:-}" mode="${2:-}"
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would ensure directory '$tgt' exists (mode=$mode)"
+        return 0
+    fi
     if [[ ! -d "$tgt" ]]; then
         _log STEP "_install_dir: creating $tgt (mode=$mode)"
-        if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would create directory '$tgt' (mode=$mode)"
-        elif [[ "${system_mode:-0}" == 0 ]]; then
+        if [[ "${system_mode:-0}" == 0 ]]; then
             mkdir -p "$tgt"
-            chmod "$mode" "$tgt"
-            _log STEP "Created: $tgt"
         else
             $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" -d "$tgt"
             _log STEP "Created: $tgt"
+            return 0
         fi
+        _log STEP "Created: $tgt"
+    fi
+    # Apply/correct permissions for new local dirs and re-installs with existing dirs
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        chmod "$mode" "$tgt"
+    else
+        $var_sudo chmod "$mode" "$tgt"
     fi
 }
 
 _install_file() {
     local src="${1:-}" dest="${2:-}" mode="${3:-}" flag="${4:-}"
-    local tgt=$(basename "$src")
+    local tgt
+    tgt=$(basename "$src")
     if [[ "${forced_mode}" == 1 ]]; then flag="--force"; fi
 
     if [[ "$dry_run" == 1 ]]; then
@@ -935,11 +930,7 @@ _setup_files() {
             _log INFO "Would create user.conf in ${csm_configs}"
         else
             _log STEP "Creating user.conf with current values"
-            for var in "${csm_var_order[@]}"; do
-                echo "${var}=${!var}" >> "$user_conf"
-            done
-            [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$user_conf"
-            chmod "$mode_conf" "$user_conf"
+            _write_conf "$user_conf"
             _log STEP "Created user.conf with current values"
         fi
     fi
@@ -954,7 +945,7 @@ _setup_network() {
 
     # Check for no container runtime
     if [[ -z "$cmd" ]]; then
-        _log ERROR "No container runtime detected. Skipping network setup."
+        _log WARN "No container runtime detected. Skipping network setup."
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would skip network creation (no runtime)"
         fi
@@ -970,7 +961,7 @@ _setup_network() {
     # Network doesn't exist - create it
     _log STEP "Network '$net_name' does not exist"
     # Check if Swarm is active to determine network driver
-    if [[ $(_detect_swarm) ]]; then
+    if _detect_swarm; then
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would create Docker Swarm overlay network '$net_name'"
         else
@@ -1083,7 +1074,7 @@ _remove_csm() {
     # Assign required variables
     _vars_setup
 
-    if [[ "$force_uninstall" == 0 ]]; then
+    if [[ "$forced_mode" == 0 ]]; then
         _log INFO "Your stacks, ${CSM_CONF_FILE}, and templates will NOT be modified."
     else
         _log INFO "Your stacks will not be touched, but ${CSM_CONF_FILE} and templates, will be removed."
@@ -1161,9 +1152,11 @@ _remove_csm() {
         fi
     fi
 
-    if [[ "$dry_run" != 1 ]]; then
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "DRY-RUN: No files removed. Container runtime, groups, and ${csm_dir} remain intact."
+    else
         _log PASS "CSM core files and symlinks have been removed."
-        _log INFO "DRY-RUN: The container runtime, groups, and ${csm_dir} directories remain intact."
+        _log INFO "The container runtime, groups, and ${csm_dir} directories remain intact."
     fi
     exit 0
 }
@@ -1184,7 +1177,9 @@ _update_csm() {
     if [[ -f "${csm_configs}/${CSM_CORE_FILE}" ]]; then
         has_existing_csm=true
         # Get current version info
-        current_version=$(grep -oP 'CSM_VERSION=\K[^[:space:]]+' "${csm_configs}/${CSM_CONF_FILE}" 2>/dev/null || echo "unknown")
+        current_version=$(awk -F= '$1=="CSM_VERSION"{gsub(/["'"'"']/, "", $2); print $2}' \
+            "${csm_configs}/${CSM_CONF_FILE}" 2>/dev/null)
+        current_version="${current_version:-unknown}"
         if [[ "$current_version" != "$installer_version" ]]; then
             _log INFO "Current version: ${mgn}${current_version}${rst}. Updating to version: ${mgn}${installer_version}${rst}"
         else
@@ -1201,7 +1196,7 @@ _update_csm() {
             local backup_file="${backup_dir}/csm-$(date +%Y%m%d_%H%M%S).sh"
             _log STEP "Backing up current csm.sh to ${backup_file}"
             cp -f "${csm_configs}/${CSM_CORE_FILE}" "$backup_file"
-            chown "${csm_uid}:${csm_gid}" "$backup_file" 2>/dev/null || true
+            [[ "${system_mode:-0}" == 1 ]] && chown "${csm_uid}:${csm_gid}" "$backup_file" 2>/dev/null || true
             chmod "$mode_conf" "$backup_file" 2>/dev/null || true
 
             # Install updated file (force to ensure overwrite)
@@ -1220,14 +1215,14 @@ _update_csm() {
         ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
     else
         $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
-        ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$csm_link"
+        ln -snf "${csm_dir}" "$csm_link"
     fi
 
     # Update CSM_VERSION in user.conf ONLY if script was replaced
     if [[ "$did_update" == true ]] && [[ -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then
         if grep -q "^CSM_VERSION=" "${csm_configs}/${CSM_CONF_FILE}" 2>/dev/null; then
             _log STEP "Updating CSM_VERSION in ${CSM_CONF_FILE}"
-            sed -i "s/^CSM_VERSION=.*/CSM_VERSION=${installer_version}/" "${csm_configs}/${CSM_CONF_FILE}"
+            sed -i "s/^CSM_VERSION=.*/CSM_VERSION=\"${installer_version}\"/" "${csm_configs}/${CSM_CONF_FILE}"
         fi
     fi
 
@@ -1292,7 +1287,7 @@ _install_csm() {
 # =============================================================================
 
 show_help() {
-    _vars_setup
+    _color_setup
 
     cat <<EOF
 ${bld}Container Stack Manager (CSM) Installation script
@@ -1321,7 +1316,7 @@ ${bld}Usage:${rst}
     ./${script_file} --update    # Update CSM core script
     ./${script_file} -fu         # Force update CSM core script, skip prompts
 
-${bld}Container Stack Manager Installer version:${rst} ${mgn}${CSM_VERSION}${rst}
+${bld}Container Stack Manager Installer version:${rst} ${mgn}${csm_version}${rst}
 EOF
 }
 
@@ -1348,6 +1343,7 @@ main() {
             echo "Another instance of the CSM Installer is already running." >&2
             exit 1
         fi
+        trap 'flock -u 200; exec 200>&-' EXIT
     fi
 
     _color_setup
@@ -1418,7 +1414,6 @@ main() {
     else
         _install_csm
     fi
-    trap 'flock -u 200; exec 200>&-; exit' EXIT
 }
 
 main "$@"
