@@ -276,9 +276,9 @@ Some helpful shell aliases:
 | Alias | Description |
 |---|---|
 | `cds [stack]` | cd into CSM root directory or a stackname dir (`$CSM_DIR`) |
-| `hostip` | Show host public IP |
-| `lanip <container>` | Show container IP via ipinfo.io |
-| `vpnip <container>` | Show container IP + host IP side-by-side |
+| `iphost` | Show host public IP |
+| `iplan <container>` | Show container IP via ipinfo.io |
+| `ipvpn <container>` | Show container IP + host IP side-by-side |
 | `genkey [number]` | Generates random value using "openssl rand -hex ## (32 is default) |
 | `wtup <container>` | Updates container using nicholas-fedor's Watchtower fork. |
 
