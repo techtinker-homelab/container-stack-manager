@@ -1504,6 +1504,7 @@ manage_template() {
 
 _print_aliases() {
     _setup_variables
+    _detect_runtime
     _log STEP "_print_aliases: genssh, ctupdate, cds"
     cat <<ALIAS
 # Container Stack Manager — shell helpers
@@ -1521,7 +1522,7 @@ wtup() {
     $csm_cmd run --rm --name "\$1-update" -v /var/run/$csm_cmd.sock:/var/run/$csm_cmd.sock ghcr.io/nicholas-fedor/watchtower --run-once "\$1"
 }
 # cd into stacks directory or a specific stack
-function cds { cd "${csm_dir}${1:+/$1}"; }
+function cds { cd "${csm_dir}\${1:+/\$1}"; }
 ALIAS
 }
 
