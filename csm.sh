@@ -475,6 +475,64 @@ _ensure_perms() {
     fi
 }
 
+stack_fix_perms() {
+    local stack_name="${1:-}"
+    _ensure_csm_state
+
+    local target
+    if [[ -n "$stack_name" ]]; then
+        target="$(_get_stack_dir "$stack_name")"
+        [[ -d "$target" ]] || _log EXIT "Stack '$stack_name' not found at $target"
+    else
+        target="$csm_dir"
+    fi
+
+    _log INFO "Fixing permissions on $target"
+    _log INFO "Skipping: appdata/ (container-owned), certs/ (700/600), .secrets/ (700/600)"
+
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would apply: dirs=2770+setgid  files=660  scripts=770"
+        _log INFO "Would apply: .secrets/=700  .secrets/*=600  certs/=700  certs/*=600"
+        return 0
+    fi
+
+    # Standard directories: 2770 + setgid. Prune appdata/certs/.secrets to skip descent.
+    find "$target" \
+        \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+        -o -type d -exec chmod 2770 {} +
+
+    # Config/data files: 660. Same prune exclusions.
+    find "$target" \
+        \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+        -o -type f ! -name '*.sh' -exec chmod 660 {} +
+
+    # Shell scripts: 770 (group-executable).
+    find "$target" \
+        \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+        -o -type f -name '*.sh' -exec chmod 770 {} +
+
+    # .secrets: directory 700, files 600.
+    if [[ -d "${target}/.secrets" ]]; then
+        chmod 700 "${target}/.secrets"
+        find "${target}/.secrets" -type f -exec chmod 600 {} +
+    fi
+
+    # certs: directory 700, files 600.
+    find "$target" -type d -name 'certs' -exec chmod 700 {} +
+    find "$target" -path '*/certs' -prune \
+        -o -path '*/certs/*' -type f -exec chmod 600 {} +
+
+    # Ownership. Only attempt chown when running as root (system install / sudo).
+    if [[ "$(id -u)" -eq 0 ]]; then
+        chown -R "${csm_uid}:${csm_gid}" "$target" 2>/dev/null \
+            || _log WARN "chown failed on $target"
+    else
+        _log WARN "Not running as root — skipping chown. Re-run with sudo to fix ownership."
+    fi
+
+    _log PASS "Permissions corrected on $target"
+}
+
 _require_name() {
     if [[ -z "${1:-}" ]]; then _log EXIT "Stack name is required."; fi
     _log STEP "_require_name: ${1:-}"
@@ -894,7 +952,7 @@ stack_ops() {
 # SECRETS MANAGEMENT (public)
 # =============================================================================
 
-secret() {
+secret_dispatch() {
     local action="${1:-}"
     shift || true
 
@@ -1600,6 +1658,12 @@ ${bld}Secrets:${rst}
     secret ls                   List all Docker secrets
     secret rm <name>            Remove a Docker secret and its backup file
 
+${bld}Maintenance:${rst}
+    fp | fix-perms [stack]      Fix permissions on CSM dir or one stack
+                                Skips: appdata/ (container-owned), certs/ and
+                                .secrets/ (set to 700/600). Run with sudo to
+                                also fix ownership (uid:gid).
+
 ${bld}Options:${rst}
     -a | --aliases              Print shell aliases to eval in your shell rc
     -h | --help                 Show this help
@@ -1640,7 +1704,7 @@ main() {
         r|rename)           stack_rename            "$@" ;;
         bu|backup)          stack_backup            "$@" ;;
         dt|rm|delete)       stack_delete            "$@" ;;
-        ls|l|list)          stack_list                   "$@" ;;
+        ls|l|list)          stack_list              "$@" ;;
         rc|recreate)        stack_recreate          "$@" ;;
         xx|purge)           stack_purge             "$@" ;;
 
@@ -1660,7 +1724,8 @@ main() {
         net)                net_info                "$@" ;;
         cfg|config)         manage_config           "$@" ;;
         t|template)         manage_template         "$@" ;;
-        secret)             secret                  "$@" ;;
+        secret)             secret_dispatch         "$@" ;;
+        fp|fix-perms)       stack_fix_perms         "$@" ;;
         *) _log FAIL "Unknown command: '$cmd'"; show_help; exit 1 ;;
     esac
 }

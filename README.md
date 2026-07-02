@@ -258,6 +258,27 @@ When creating a secret, CSM will (in order of precedence):
 2. Read from stdin if piped
 3. Prompt for input interactively (hidden)
 
+### Maintenance
+
+| Command | Aliases | Description |
+|---|---|---|
+| `fix-perms [stack]` | `fp` | Repair permissions on `CSM_DIR` or a single stack |
+
+Applies the correct permission model recursively:
+
+| Path | Mode | Notes |
+|---|---|---|
+| Standard directories | `2770` + setgid | New files inherit group ownership |
+| Config/data files | `660` | Group read/write |
+| Shell scripts (`*.sh`) | `770` | Group-executable |
+| `.secrets/` directory | `700` | Owner-only |
+| `.secrets/*` files | `600` | Owner-only |
+| `certs/` directories | `700` | TLS private keys must be owner-only |
+| `certs/*` files | `600` | Owner-only |
+| `appdata/` | **untouched** | Container-managed; `chmod` here breaks running services |
+
+Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-run`.
+
 ### Options
 
 | Flag | Description |

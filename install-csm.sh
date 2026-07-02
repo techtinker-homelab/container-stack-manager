@@ -18,7 +18,7 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.7.1"
+csm_version="0.7.2"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
