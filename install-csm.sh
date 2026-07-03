@@ -18,7 +18,7 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.7.2"
+csm_version="0.7.3"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -369,7 +369,7 @@ _vars_setup() {
     if [[ -n "${CSM_DIR}" && ("${CSM_DIR}" != /* || "${CSM_DIR}" == "${script_path}"* || "${CSM_DIR}" == *"${script_file}"*) ]]; then
         local _default_dir
         if [[ "${system_mode:-0}" == 0 ]]; then
-            _default_dir="${HOME}/stacks"
+            _default_dir="${user_home}/stacks"
         else
             _default_dir="/srv/stacks"
         fi
@@ -378,16 +378,24 @@ _vars_setup() {
     fi
 
     # Map CSM_* to internal csm_* variables (with variable expansion)
-    csm_version="${CSM_VERSION:-${csm_version:-undefined}}"
-    csm_runtime="${CSM_RUNTIME:-docker}"
     csm_gid="${CSM_GID:-2000}"
     csm_uid="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
     csm_dir="${CSM_DIR:-/srv/stacks}"
+    csm_version="${CSM_VERSION:-${csm_version:-undefined}}"
+    csm_runtime="${CSM_RUNTIME:-docker}"
     csm_backups="${CSM_BACKUPS}"
     csm_configs="${CSM_CONFIGS}"
     csm_secrets="${CSM_SECRETS}"
     csm_templates="${CSM_TEMPLATES}"
     csm_network="${CSM_NET_NAME:-csm_network}"
+
+    # Auto-detect system install when csm_dir is a system path but CSM_SYSTEM_INSTALL
+    # wasn't written by an older installer that predates that variable.
+    if [[ "$system_mode" == 0 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
+        _log STEP "Auto-detected system install from csm_dir=${csm_dir}"
+        system_mode=1
+        CSM_SYSTEM_INSTALL=1
+    fi
 
     # Owner/group setup (runtime-dependent, so after sourcing)
     csm_owner="${SUDO_USER:-$(id -un)}"

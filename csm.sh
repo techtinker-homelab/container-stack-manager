@@ -1602,7 +1602,12 @@ csm_upgrade() {
     fi
 
     _log INFO "Running upgrade from ${ylw}${repo_path}${rst} ..."
-    if [[ "${CSM_SYSTEM_INSTALL:-0}" == 1 ]]; then
+    # Infer system install from csm_dir path for installs predating CSM_SYSTEM_INSTALL
+    local _is_system="${CSM_SYSTEM_INSTALL:-0}"
+    if [[ "$_is_system" != 1 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
+        _is_system=1
+    fi
+    if [[ "$_is_system" == 1 ]]; then
         exec sudo bash "$installer" --update --system
     else
         exec bash "$installer" --update
