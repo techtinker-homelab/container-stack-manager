@@ -352,7 +352,7 @@ _check_prereqs() {
         csm_gid="$(_get_gid "${csm_group:-docker}")"
     fi
     if [[ -z "$csm_gid" ]]; then
-        _log EXIT "Container group '$csm_group' not found or GID cannot be determined."
+        _log EXIT "Container group '${cyn}$csm_group${rst}' not found or GID cannot be determined."
     fi
 
     if [[ -z "${csm_uid:-}" ]]; then
@@ -369,7 +369,7 @@ _check_prereqs() {
 
     # Check backups directory existence
     if [[ ! -d "$csm_backups" ]]; then
-        _log WARN "Backups directory not found: $csm_backups (run csm-install.sh to repair)"
+        _log WARN "Backups directory not found: ${ylw}$csm_backups${rst} (run csm-install.sh to repair)"
     fi
 }
 
@@ -423,15 +423,15 @@ _ensure_perms() {
     _log STEP "_ensure_perms: ensuring correct permissions on $target"
 
     if [[ ! -d "$target" ]]; then
-        _log WARN "Directory not found: $target"
+        _log WARN "Directory not found: ${ylw}$target${rst}"
         return 1
     fi
 
     local mode
     mode="$(_get_mode "$target")"
     if [[ -z "$mode" ]]; then
-        _log WARN "Unable to get permissions for $target"
-        _log WARN "Fix manually: chmod -R 2770 \"$target\" && find \"$target\" -type f -exec chmod 660 {} +"
+        _log WARN "Unable to get permissions for ${ylw}$target${rst}"
+        _log WARN "Fix manually: ${ylw}chmod -R 2770 \"$target\" && find \"$target\" -type f -exec chmod 660 {} +${rst}"
         return 1
     fi
 
@@ -440,7 +440,7 @@ _ensure_perms() {
         return 0
     fi
 
-    _log WARN "Directory $target has mode $mode (expected 2770 with setgid)."
+    _log WARN "Directory ${ylw}$target${rst} has mode ${ylw}$mode${rst} (expected 2770 with setgid)."
 
     local should_fix=false
     if [[ "$forced_mode" == 1 ]]; then
@@ -459,7 +459,7 @@ _ensure_perms() {
     if [[ "$should_fix" == true ]]; then
         _log STEP "_ensure_perms: applying permission fixes (chmod -R + batched find for speed)"
         if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would correct permissions on $target"
+            _log INFO "Would correct permissions on ${ylw}$target${rst}"
             return 0
         fi
 
@@ -469,9 +469,9 @@ _ensure_perms() {
         find "$target" -type d ! -name '.secrets' -exec chmod g+s {} + 2>/dev/null || true
         [[ -d "${target}/.secrets" ]] && chmod 700 "${target}/.secrets" 2>/dev/null || true
 
-        _log PASS "Permissions corrected on $target"
+        _log PASS "Permissions corrected on ${ylw}$target${rst}"
     else
-        _log WARN "Left $target with non-standard permissions."
+        _log WARN "Left ${ylw}$target${rst} with non-standard permissions."
     fi
 }
 
@@ -482,17 +482,17 @@ stack_fix_perms() {
     local target
     if [[ -n "$stack_name" ]]; then
         target="$(_get_stack_dir "$stack_name")"
-        [[ -d "$target" ]] || _log EXIT "Stack '$stack_name' not found at $target"
+        [[ -d "$target" ]] || _log EXIT "Stack '${cyn}$stack_name${rst}' not found at ${ylw}$target${rst}"
     else
         target="$csm_dir"
     fi
 
-    _log INFO "Fixing permissions on $target"
-    _log INFO "Skipping: appdata/ (container-owned), certs/ (700/600), .secrets/ (700/600)"
+    _log INFO "Fixing permissions on ${ylw}$target${rst}"
+    _log INFO "Skipping: ${ylw}appdata/${rst} (container-owned), ${ylw}certs/${rst} (700/600), ${ylw}.secrets/${rst} (700/600)"
 
     if [[ "${dry_run:-0}" == "1" ]]; then
-        _log INFO "Would apply: dirs=2770+setgid  files=660  scripts=770"
-        _log INFO "Would apply: .secrets/=700  .secrets/*=600  certs/=700  certs/*=600"
+        _log INFO "Would apply: dirs=${ylw}2770+setgid${rst}  files=${ylw}660${rst}  scripts=${ylw}770${rst}"
+        _log INFO "Would apply: ${ylw}.secrets/${rst}=700  ${ylw}.secrets/*${rst}=600  ${ylw}certs/${rst}=700  ${ylw}certs/*${rst}=600"
         return 0
     fi
 
@@ -525,12 +525,12 @@ stack_fix_perms() {
     # Ownership. Only attempt chown when running as root (system install / sudo).
     if [[ "$(id -u)" -eq 0 ]]; then
         chown -R "${csm_uid}:${csm_gid}" "$target" 2>/dev/null \
-            || _log WARN "chown failed on $target"
+            || _log WARN "chown failed on ${ylw}$target${rst}"
     else
         _log WARN "Not running as root — skipping chown. Re-run with sudo to fix ownership."
     fi
 
-    _log PASS "Permissions corrected on $target"
+    _log PASS "Permissions corrected on ${ylw}$target${rst}"
 }
 
 _require_name() {
@@ -552,7 +552,7 @@ _require_compose() {
     stack_name="$(_require_name "${1:-}")"
     file="${csm_dir}/${stack_name}/compose.yml"
     _log STEP "_require_compose: checking $file"
-    if [[ ! -f "$file" ]]; then _log EXIT "Compose file not found: $file"; fi
+    if [[ ! -f "$file" ]]; then _log EXIT "Compose file not found: ${ylw}$file${rst}"; fi
     echo "$file"
 }
 
@@ -561,7 +561,7 @@ _stack_validate() {
     stack_name="${1:-}"
     stack_dir="$(_get_stack_dir "$stack_name")"
     if [[ ! -d "$stack_dir" ]]; then
-        _log EXIT "Stack '$stack_name' not found at $stack_dir"
+        _log EXIT "Stack '${cyn}$stack_name${rst}' not found at ${ylw}$stack_dir${rst}"
     fi
     echo "$stack_name $stack_dir"
 }
@@ -638,7 +638,7 @@ stack_create() {
     temp_env="$csm_configs/${target_scope}.env"
 
     _log STEP "stack_create: name=$stack_name, dir=$stack_dir, scope=$target_scope"
-    if [[ -d "$stack_dir" ]]; then _log EXIT "Stack '$stack_name' already exists at $stack_dir"; fi
+    if [[ -d "$stack_dir" ]]; then _log EXIT "Stack '${cyn}$stack_name${rst}' already exists at ${ylw}$stack_dir${rst}"; fi
 
     _log STEP "stack_create: creating directories..."
     install -o "$csm_uid" -g "$csm_gid" -m "$mode_exec" -d "$stack_dir"
@@ -668,7 +668,7 @@ stack_create() {
         sed -i.bak "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"
         rm -f "$stack_dir/compose.yml.bak"
     else
-        _log WARN "Template not found: $temp_compose. Falling back to internal boilerplate."
+        _log WARN "Template not found: ${ylw}$temp_compose${rst}. Falling back to internal boilerplate."
         cat > "${stack_dir}/compose.yml" <<EOF
 networks:
   ${csm_network}:
@@ -700,7 +700,7 @@ EOF
     _log STEP "stack_create: dropping .$target_scope marker file"
     touch "$stack_dir/.$target_scope"
 
-    _log PASS "Stack '$stack_name' created at ${stack_dir} [Scope: $target_scope]"
+    _log PASS "Stack '${cyn}$stack_name${rst}' created at ${ylw}${stack_dir}${rst} [Scope: ${mgn}$target_scope${rst}]"
 }
 
 stack_rename() {
@@ -711,13 +711,13 @@ stack_rename() {
     new_dir="$(_get_stack_dir "$new_name")"
 
     if [[ -d "$new_dir" ]]; then
-        _log EXIT "Stack '$new_name' already exists at $new_dir"
+        _log EXIT "Stack '${cyn}$new_name${rst}' already exists at ${ylw}$new_dir${rst}"
     fi
     if [[ ! -d "$old_dir" ]]; then
-        _log EXIT "Stack '$old_name' not found at $old_dir"
+        _log EXIT "Stack '${cyn}$old_name${rst}' not found at ${ylw}$old_dir${rst}"
     fi
     mv "$old_dir" "$new_dir"
-    _log PASS "Stack '$old_name' renamed to '$new_name'."
+    _log PASS "Stack '${cyn}$old_name${rst}' renamed to '${cyn}$new_name${rst}'."
 }
 
 stack_edit() {
@@ -738,9 +738,9 @@ stack_backup() {
 
     mkdir -p "$backup_dir"
     if tar -czf "$backup_file" -C "$csm_dir" "$stack_name" 2>/dev/null; then
-        _log PASS "Backup created: $backup_file"
+        _log PASS "Backup created: ${ylw}$backup_file${rst}"
     else
-        _log FAIL "Backup failed: $backup_file"
+        _log FAIL "Backup failed: ${ylw}$backup_file${rst}"
         return 1
     fi
 }
@@ -750,7 +750,7 @@ stack_recreate() {
     read -r stack_name stack_dir <<< "$(_stack_validate "${1:-}")"
 
     _log WARN "This will delete the current stack directory and create a clean stack with the same name."
-    if ! _confirm_no "Confirm RECREATE for '$stack_name'?"; then _log INFO "Cancelled."; return 0; fi
+    if ! _confirm_no "Confirm RECREATE for '${cyn}$stack_name${rst}'?"; then _log INFO "Cancelled."; return 0; fi
 
     stack_delete "$stack_name" "force"
     stack_create "$stack_name"
@@ -760,14 +760,14 @@ stack_delete() {
     local stack_name stack_dir
     read -r stack_name stack_dir <<< "$(_stack_validate "${1:-}")"
 
-    _log WARN "This will remove containers, BACKUP the stack, then PERMANENTLY DELETE '$stack_name' and ALL data."
+    _log WARN "This will remove containers, BACKUP the stack, then PERMANENTLY DELETE '${cyn}$stack_name${rst}' and ALL data."
     if ! _confirm_no "Confirm DELETE of ${cyn}$stack_dir${red} (with backup)?"; then
     _log INFO "Delete operation cancelled."; return 0; fi
 
     stack_ops "down" "$stack_name"
     stack_backup "$stack_name"
         rm -rf "$stack_dir"
-    _log PASS "Stack '$stack_name' backed up and deleted."
+    _log PASS "Stack '${cyn}$stack_name${rst}' backed up and deleted."
 }
 
 stack_purge() {
@@ -795,7 +795,7 @@ stack_purge() {
         if _confirm_no "Permanently delete '${cyn}$stack${red}' folder and ${ylw}ALL${red} associated data?"; then
             rm -rf "$stack_dir"
         else
-            _log INFO "Skipping $stack."
+            _log INFO "Skipping ${cyn}$stack${rst}."
             continue
         fi
 
@@ -805,9 +805,9 @@ stack_purge() {
         then
             rm -rf "$csm_backups/$stack"
             backups_deleted=true
-            _log PASS "All ${cyn}$stack${grn} backups deleted."
+            _log PASS "All ${cyn}$stack${rst} backups deleted."
         fi
-        _log PASS "Stack '${cyn}$stack${grn}' purged."
+        _log PASS "Stack '${cyn}$stack${rst}' purged."
     done
 }
 
@@ -833,25 +833,25 @@ stack_ops() {
                         set +a
                     fi
                     if docker stack deploy --detach=true -c "$file" "$stack_name"; then
-                        _log PASS "Swarm stack '$stack_name' started."
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' started."
                     else
-                        _log EXIT "Failed to start Swarm stack '$stack_name'."
+                        _log EXIT "Failed to start Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
                     case "$action" in
                         start)
                             if "$csm_cmd" compose -f "$file" start; then
-                                _log PASS "Stack '$stack_name' started."
+                                _log PASS "Stack '${cyn}$stack_name${rst}' started."
                             else
-                                _log EXIT "Failed to start Local stack '$stack_name'."
+                                _log EXIT "Failed to start Local stack '${cyn}$stack_name${rst}'."
                             fi
                             ;;
                         up)
                             if "$csm_cmd" compose -f "$file" up -d --remove-orphans; then
-                                _log PASS "Stack '$stack_name' is up."
+                                _log PASS "Stack '${cyn}$stack_name${rst}' is up."
                             else
-                                _log EXIT "Failed to bring up Local stack '$stack_name'."
+                                _log EXIT "Failed to bring up Local stack '${cyn}$stack_name${rst}'."
                             fi
                             ;;
                     esac
@@ -862,25 +862,25 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     if docker stack rm "$stack_name"; then
-                        _log PASS "Swarm stack '$stack_name' stopped."
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' stopped."
                     else
-                        _log EXIT "Failed to stop Swarm stack '$stack_name'."
+                        _log EXIT "Failed to stop Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
                     case "$action" in
                         stop)
                             if "$csm_cmd" compose -f "$file" stop; then
-                                _log PASS "Stack '$stack_name' stopped."
+                                _log PASS "Stack '${cyn}$stack_name${rst}' stopped."
                             else
-                                _log EXIT "Failed to stop Local stack '$stack_name'."
+                                _log EXIT "Failed to stop Local stack '${cyn}$stack_name${rst}'."
                             fi
                             ;;
                         down)
                             if "$csm_cmd" compose -f "$file" down; then
-                                _log PASS "Stack '$stack_name' brought down."
+                                _log PASS "Stack '${cyn}$stack_name${rst}' brought down."
                             else
-                                _log EXIT "Failed to bring down Local stack '$stack_name'."
+                                _log EXIT "Failed to bring down Local stack '${cyn}$stack_name${rst}'."
                             fi
                             ;;
                     esac
@@ -891,16 +891,16 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     if docker stack deploy -c "$file" "$stack_name"; then
-                        _log PASS "Swarm stack '$stack_name' restarted."
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' restarted."
                     else
-                        _log EXIT "Failed to restart Swarm stack '$stack_name'."
+                        _log EXIT "Failed to restart Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
                     if "$csm_cmd" compose -f "$file" restart; then
-                        _log PASS "Stack '$stack_name' restarted."
+                        _log PASS "Stack '${cyn}$stack_name${rst}' restarted."
                     else
-                        _log EXIT "Failed to restart Local stack '$stack_name'."
+                        _log EXIT "Failed to restart Local stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
             esac
@@ -909,17 +909,17 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     if docker stack deploy -c "$file" "$stack_name" --prune; then
-                        _log PASS "Swarm stack '$stack_name' bounced (redeployed)."
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' bounced (redeployed)."
                     else
-                        _log EXIT "Failed to bounce Swarm stack '$stack_name'."
+                        _log EXIT "Failed to bounce Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
                     "$csm_cmd" compose -f "$file" down
                     if "$csm_cmd" compose -f "$file" up -d --remove-orphans; then
-                        _log PASS "Stack '$stack_name' bounced."
+                        _log PASS "Stack '${cyn}$stack_name${rst}' bounced."
                     else
-                        _log EXIT "Failed to bounce Local stack '$stack_name'."
+                        _log EXIT "Failed to bounce Local stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
             esac
@@ -928,22 +928,22 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     if docker stack deploy -c "$file" --resolve-image=always "$stack_name"; then
-                        _log PASS "Swarm stack '$stack_name' updated."
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' updated."
                     else
-                        _log EXIT "Failed to update Swarm stack '$stack_name'."
+                        _log EXIT "Failed to update Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
                     if ( "$csm_cmd" compose -f "$file" pull && "$csm_cmd" compose -f "$file" up -d ); then
-                        _log PASS "Stack '$stack_name' updated."
+                        _log PASS "Stack '${cyn}$stack_name${rst}' updated."
                     else
-                        _log EXIT "Failed to update Local stack '$stack_name'."
+                        _log EXIT "Failed to update Local stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
             esac
             ;;
         *)
-            _log EXIT "Unknown stack operation: $action"
+            _log EXIT "Unknown stack operation: ${mgn}$action${rst}"
             ;;
     esac
 }
@@ -960,7 +960,7 @@ secret_dispatch() {
         ls|list)        secret_list   "$@" ;;
         rm|remove)      secret_remove "$@" ;;
         nw|new|create)  secret_create "$@" ;;
-        *) _log EXIT "Unknown secret action: '$action' (options: cr (create/new), ls (list), rm (remove))" ;;
+        *) _log EXIT "Unknown secret action: '${mgn}$action${rst}' (options: cr (create/new), ls (list), rm (remove))" ;;
     esac
 }
 
@@ -991,15 +991,15 @@ _secret_validate_file() {
     file="$1"
 
     if [[ -L "$file" ]]; then
-        _log EXIT "Refusing symlinked secret file: $file"
+        _log EXIT "Refusing symlinked secret file: ${ylw}$file${rst}"
     fi
     if [[ ! -r "$file" ]]; then
-        _log EXIT "Secret file exists but is not readable: $file"
+        _log EXIT "Secret file exists but is not readable: ${ylw}$file${rst}"
     fi
 
     mode="$(_get_mode "$file")"
     if [[ "${mode:-}" != "600" ]]; then
-        _log WARN "Secret file permissions are ${mode:-}, expected 600."
+        _log WARN "Secret file permissions are ${ylw}${mode:-}${rst}, expected ${ylw}600${rst}."
     fi
 }
 
@@ -1010,20 +1010,20 @@ secret_create() {
     secret_file="${csm_secrets}/${name}.secret"
 
     if [[ ! -d "$csm_secrets" ]]; then
-        _log EXIT "The csm_secrets directory does not exist. Unable to create backup secret, exiting."
+        _log EXIT "Secrets directory not found: ${ylw}$csm_secrets${rst}. Unable to create backup secret."
     fi
 
     _detect_swarm || _log EXIT "Swarm must be active to create Docker secrets."
 
     if docker secret inspect "$name" >/dev/null 2>&1; then
-        _log EXIT "Docker secret '$name' already exists. Use 'secret-rm' first."
+        _log EXIT "Docker secret '${cyn}$name${rst}' already exists. Use 'secret-rm' first."
     fi
 
     if [[ -f "$secret_file" ]]; then
         _secret_validate_file "$secret_file"
         docker secret create "$name" "$secret_file" \
-            && _log PASS "Docker secret '$name' created from $secret_file." \
-            || _log EXIT "Failed to create Docker secret '$name' from file."
+            && _log PASS "Docker secret '${cyn}$name${rst}' created from ${ylw}$secret_file${rst}." \
+            || _log EXIT "Failed to create Docker secret '${cyn}$name${rst}' from file."
         return 0
     fi
 
@@ -1038,8 +1038,8 @@ secret_create() {
         fi
 
         docker secret create "$name" "$secret_file" \
-            && _log PASS "Docker secret '$name' created from stdin (saved to $secret_file)." \
-            || { rm -f "$secret_file"; _log EXIT "Failed to create Docker secret '$name'."; }
+            && _log PASS "Docker secret '${cyn}$name${rst}' created from stdin (saved to ${ylw}$secret_file${rst})." \
+            || { rm -f "$secret_file"; _log EXIT "Failed to create Docker secret '${cyn}$name${rst}'."; }
         return 0
     fi
 
@@ -1057,8 +1057,8 @@ secret_create() {
         }
 
     docker secret create "$name" "$secret_file" \
-        && _log PASS "Docker secret '$name' created from prompt input (saved to $secret_file)." \
-        || { rm -f "$secret_file"; _log EXIT "Failed to create Docker secret '$name'."; }
+        && _log PASS "Docker secret '${cyn}$name${rst}' created from prompt input (saved to ${ylw}${secret_file}${rst})." \
+        || { rm -f "$secret_file"; _log EXIT "Failed to create Docker secret '${cyn}$name${rst}'."; }
 
     unset value
 }
@@ -1072,24 +1072,24 @@ secret_remove() {
 
     _detect_swarm || _log EXIT "Swarm must be active to remove Docker secrets."
 
-    if ! _confirm_no "Remove Docker secret '$name' and backup file?"; then
+    if ! _confirm_no "Remove Docker secret '${cyn}$name${rst}' and backup file?"; then
         _log INFO "Cancelled."
         return 0
     fi
 
     if ! docker secret inspect "$name" >/dev/null 2>&1; then
-        _log EXIT "Docker secret '$name' not found."
+        _log EXIT "Docker secret '${cyn}$name${rst}' not found."
     fi
 
     docker secret rm "$name" \
-        && _log PASS "Docker secret '$name' removed." \
-        || _log EXIT "Failed to remove Docker secret '$name' (it may still be attached to a service)."
+        && _log PASS "Docker secret '${cyn}$name${rst}' removed." \
+        || _log EXIT "Failed to remove Docker secret '${cyn}$name${rst}' (it may still be attached to a service)."
 
     if [[ -f "$secret_file" ]]; then
-        if [[ -L "$secret_file" ]]; then _log EXIT "Refusing symlinked secret file: $secret_file"; fi
+        if [[ -L "$secret_file" ]]; then _log EXIT "Refusing symlinked secret file: ${ylw}$secret_file${rst}"; fi
         rm -f "$secret_file" \
-            && _log PASS "Backup secret file removed: $secret_file" \
-            || _log WARN "Failed to remove backup secret file: $secret_file"
+            && _log PASS "Backup secret file removed: ${ylw}$secret_file${rst}" \
+            || _log WARN "Failed to remove backup secret file: ${ylw}$secret_file${rst}"
     fi
 }
 
@@ -1135,7 +1135,7 @@ stack_info() {
                 local) _compose_config "$file" ;;
                 swarm)
                     if _get_swarm_stacks | grep -qw "$stack_name"; then
-                        _log PASS "Stack '$stack_name' is deployed (config validated during deployment)."
+                        _log PASS "Stack '${cyn}$stack_name${rst}' is deployed (config validated during deployment)."
                     else
                         _compose_config "$file"
                     fi
@@ -1159,10 +1159,10 @@ stack_info() {
                         done < <(docker service ls --filter "name=$stack_name" --format "{{.Name}}" 2>/dev/null)
 
                         if [[ ${#services[@]} -eq 0 ]]; then
-                            _log EXIT "No services found for stack '$stack_name'"
+                            _log EXIT "No services found for stack '${cyn}$stack_name${rst}'"
                         fi
 
-                        _log INFO "Available services in stack '$stack_name':"
+                        _log INFO "Available services in stack '${cyn}$stack_name${rst}':"
                         for i in "${!services[@]}"; do
                             printf "  %d) %s\n" "$((i+1))" "${services[$i]}"
                         done
@@ -1172,7 +1172,7 @@ stack_info() {
                         if [[ -n "$choice" && "$choice" =~ ^[0-9]+$ ]]; then
                             local index=$((choice-1))
                             if [[ $index -ge 0 && $index -lt ${#services[@]} ]]; then
-                                _log INFO "Showing logs for: ${services[$index]}"
+                                _log INFO "Showing logs for: ${cyn}${services[$index]}${rst}"
                                 docker service logs --tail "$lines" -f "${services[$index]}"
                             else
                                 _log WARN "Invalid selection"
@@ -1203,9 +1203,9 @@ _get_swarm_stacks() {
 _compose_config () {
     local file="${1}"
     if "$csm_cmd" compose -f "$file" config -q 2>&1; then
-        _log PASS "Config valid: $file"
+        _log PASS "Config valid: ${ylw}$file${rst}"
     else
-        _log EXIT "Config invalid: $file"
+        _log EXIT "Config invalid: ${ylw}$file${rst}"
     fi
 }
 
@@ -1245,7 +1245,7 @@ stack_list() {
     done
 
     _log STEP "stack_list: csm_dir=$csm_dir"
-    if [[ ! -d "$csm_dir" ]]; then _log EXIT "Stacks directory not found: $csm_dir"; fi
+    if [[ ! -d "$csm_dir" ]]; then _log EXIT "Stacks directory not found: ${ylw}$csm_dir${rst}"; fi
 
     if [[ "$swarm_active" == true ]]; then
         # _get_swarm_stacks is now lazy/cached — this is cheap after first fetch
@@ -1380,7 +1380,7 @@ stack_list() {
         # Format as table
         printf '%s' "$data" | _format_tabular_data "$header"
     else
-        _log WARN "No valid stacks found in $csm_dir"
+        _log WARN "No valid stacks found in ${ylw}$csm_dir${rst}"
     fi
 
     if [[ ${#empty_dirs[@]} -gt 0 ]]; then
@@ -1477,7 +1477,7 @@ net_info() {
                 | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
             ;;
         *)
-                _log FAIL "Unknown net action: $action"
+                _log FAIL "Unknown net action: ${mgn}$action${rst}"
                 _log INFO "Available: h|host, i|inspect [name], l|ls|list"
                 return 1
             ;;
@@ -1516,7 +1516,7 @@ manage_config() {
             _log PASS "Configuration reloaded."
             ;;
         *)
-            _log FAIL "Unknown config action: $action"
+            _log FAIL "Unknown config action: ${mgn}$action${rst}"
             _log INFO "Usage: csm config [show|edit|reload]"
             return 1
             ;;
@@ -1593,15 +1593,15 @@ csm_upgrade() {
     local installer=""
 
     if [[ -z "$repo_path" ]]; then
-        _log EXIT "CSM_REPO_PATH is not set in user.conf. Re-run install-csm.sh to set it, then retry."
+        _log EXIT "CSM_REPO_PATH is not set in ${ylw}user.conf${rst}. Re-run ${ylw}install-csm.sh${rst} to set it, then retry."
     fi
 
     installer="${repo_path}/install-csm.sh"
     if [[ ! -f "$installer" ]]; then
-        _log EXIT "Installer not found at ${installer}. Verify CSM_REPO_PATH in user.conf."
+        _log EXIT "Installer not found at ${ylw}${installer}${rst}. Verify CSM_REPO_PATH in ${ylw}user.conf${rst}."
     fi
 
-    _log INFO "Running upgrade from ${repo_path} ..."
+    _log INFO "Running upgrade from ${ylw}${repo_path}${rst} ..."
     if [[ "${CSM_SYSTEM_INSTALL:-0}" == 1 ]]; then
         exec sudo bash "$installer" --update --system
     else
@@ -1726,7 +1726,7 @@ main() {
         t|template)         manage_template         "$@" ;;
         secret)             secret_dispatch         "$@" ;;
         fp|fix-perms)       stack_fix_perms         "$@" ;;
-        *) _log FAIL "Unknown command: '$cmd'"; show_help; exit 1 ;;
+        *) _log FAIL "Unknown command: '${mgn}$cmd${rst}'"; show_help; exit 1 ;;
     esac
 }
 
