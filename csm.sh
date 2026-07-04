@@ -845,6 +845,11 @@ stack_purge() {
     target_stacks=("$@")
     backups_deleted=false
 
+    if [[ ${#target_stacks[@]} -eq 0 ]]; then
+        _log INFO "No stacks specified. Usage: csm purge <stack> [stack...]"
+        return 0
+    fi
+
     # Iterate through stacksdir and add all stacks to purge list (disabled, but keep code)
     # if [[ ${#target_stacks[@]} -eq 0 ]]; then
     #     _log WARN "No stacks specified. Gathering ${mgn}ALL${ylw} stacks for purge."
@@ -1203,7 +1208,11 @@ secret_remove() {
 
 secret_list() {
     _detect_swarm || _log EXIT "Swarm must be active to list Docker secrets."
-    docker secret ls --format "table {{.Name}}\t{{.CreatedAt}}\t{{.UpdatedAt}}"
+    if [[ -z "$(docker secret ls --quiet 2>/dev/null)" ]]; then
+        _log INFO "No Docker secrets found."
+    else
+        docker secret ls --format "table {{.Name}}\t{{.CreatedAt}}\t{{.UpdatedAt}}"
+    fi
 }
 
 # =============================================================================
@@ -1488,7 +1497,7 @@ stack_list() {
         # Format as table
         printf '%s' "$data" | _format_tabular_data "$header"
     else
-        _log WARN "No valid stacks found in ${ylw}$csm_dir${rst}"
+        _log INFO "No stacks found in ${ylw}$csm_dir${rst}"
     fi
 
     if [[ ${#empty_dirs[@]} -gt 0 ]]; then
@@ -1514,26 +1523,41 @@ stack_ps() {
         case "$scope" in
             local)
                 local file="$(_require_compose "$stack_name")"
-                "$csm_cmd" compose -f "$file" ps
+                if [[ -z "$("$csm_cmd" compose -f "$file" ps --quiet 2>/dev/null)" ]]; then
+                    _log INFO "No running containers for stack '${cyn}$stack_name${rst}'."
+                else
+                    "$csm_cmd" compose -f "$file" ps
+                fi
                 ;;
             swarm)
                 _detect_swarm
-                docker stack ps "$stack_name"
+                local swarm_ps_output
+                swarm_ps_output="$(docker stack ps "$stack_name" 2>/dev/null)"
+                if [[ -z "$swarm_ps_output" || "$(printf '%s\n' "$swarm_ps_output" | wc -l)" -le 1 ]]; then
+                    _log INFO "No tasks found for swarm stack '${cyn}$stack_name${rst}'."
+                else
+                    printf '%s\n' "$swarm_ps_output"
+                fi
                 ;;
         esac
         return
     fi
 
     # All containers
-    "$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" \
-        | sort -k2,2 \
-        | awk 'BEGIN { FS="\t"; OFS="\t" } {
-            gsub(/0\.0\.0\.0:/, "", $4)
-            gsub(/, *\[::\]:[^ ]*/, "", $4)
-            gsub(/\*:/, "", $4)
-            print $1, $2, $3, $4
-        }' \
-        | _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS"
+    local container_data
+    container_data="$("$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | sort -k2,2)"
+    if [[ -z "$container_data" ]]; then
+        _log INFO "No containers found."
+    else
+        printf '%s\n' "$container_data" \
+            | awk 'BEGIN { FS="\t"; OFS="\t" } {
+                gsub(/0\.0\.0\.0:/, "", $4)
+                gsub(/, *\[::\]:[^ ]*/, "", $4)
+                gsub(/\*:/, "", $4)
+                print $1, $2, $3, $4
+            }' \
+            | _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS"
+    fi
 
     # # TODO: Needs testing; while loops are slower than `sed` but more portable.
     # while IFS=$'\t' read -r id name status ports; do
