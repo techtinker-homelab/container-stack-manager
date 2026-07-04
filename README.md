@@ -348,7 +348,8 @@ Edit with `csm config edit` or manually edit `CSM_DIR/.configs/user.conf`.
 | `CSM_CONFIGS` | `${CSM_DIR}/.configs` | Config files location |
 | `CSM_SECRETS` | `${CSM_DIR}/.secrets` | Secrets backup location |
 | `CSM_TEMPLATES` | `${CSM_DIR}/.templates` | Templates location |
-| `CSM_NET_NAME` | `external_edge` | Default external network |
+| `CSM_NET_EXTERNAL` | `external_edge` | Edge/ingress-facing network (created at install) |
+| `CSM_NET_INTERNAL` | `internal_only` | Internal-only network for swarm stacks (created at install) |
 | `CSM_NET_CIDR` | `172.20.0.0/16` | Network subnet |
 | `CSM_VOLUME_SCOPE` | `local` | Volume scope |
 | `CSM_VOLUME_LABEL` | `csm_volume` | Volume label |

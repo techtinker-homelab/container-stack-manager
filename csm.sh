@@ -391,6 +391,52 @@ _confirm_no() {
 # CONFIGURATION
 # =============================================================================
 
+# Safe config loader: parses KEY=VALUE from a config file WITHOUT sourcing it,
+# so a group-writable user.conf can never execute shell code (as root under
+# sudo). Only known CSM_* keys on the allowlist are honored, and values are
+# never evaluated — deferred ${...} expansions are intentionally NOT supported
+# (see _template_url for how template URLs are derived in code instead).
+_load_conf() {
+    local conf_file="$1" line key value a ok
+    [[ -f "$conf_file" ]] || return 0
+    local allowed=(
+        CSM_VERSION CSM_REPO_PATH CSM_SYSTEM_INSTALL CSM_RUNTIME
+        CSM_GID CSM_UID CSM_DIR CSM_BACKUPS CSM_CONFIGS CSM_SECRETS CSM_TEMPLATES
+        CSM_NET_EXTERNAL CSM_NET_INTERNAL CSM_NET_CIDR CSM_VOLUME_LABEL
+        CSM_BACKUP_MAX_AGE CSM_BACKUP_COMPRESSION
+        CSM_ENV_LOCAL CSM_ENV_SWARM CSM_YML_LOCAL CSM_YML_SWARM CSM_CONF_FILE
+        CSM_TEMPLATE_SOURCE CSM_TEMPLATE_BRANCH CSM_TEMPLATE_REPO_NAME
+        CSM_TEMPLATE_UPDATE_INTERVAL
+        CSM_TEMPLATE_GITLAB_OWNER CSM_TEMPLATE_CODEBERG_OWNER CSM_TEMPLATE_GITHUB_OWNER
+    )
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"                                   # strip CRLF
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        line="${line#export }"                                 # tolerate 'export KEY=...'
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        key="${key//[[:space:]]/}"                             # tolerate 'KEY = value'
+        value="${line#*=}"
+        ok=0
+        for a in "${allowed[@]}"; do [[ "$key" == "$a" ]] && { ok=1; break; }; done
+        if [[ "$ok" != 1 ]]; then
+            _log WARN "_load_conf: ignoring unknown config key in ${ylw}$conf_file${rst}: ${key}"
+            continue
+        fi
+        # Strip one layer of matching surrounding quotes (plus any trailing
+        # inline comment); never evaluate the value.
+        if [[ "$value" =~ ^[[:space:]]*\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
+            || [[ "$value" =~ ^[[:space:]]*\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        else
+            value="${value#"${value%%[![:space:]]*}"}"        # ltrim
+            value="${value%%[[:space:]]#*}"                    # strip inline comment
+            value="${value%"${value##*[![:space:]]}"}"         # rtrim
+        fi
+        printf -v "$key" '%s' "$value"                         # global assignment, no eval
+    done < "$conf_file"
+}
+
 _setup_variables() {
     local config_files=(
         "${script_dir}/user.conf"
@@ -399,8 +445,8 @@ _setup_variables() {
 
     for config in "${config_files[@]}"; do
         if [[ -f "$config" ]]; then
-            source "$config"
-            _log STEP "_setup_variables: sourced $config"
+            _load_conf "$config"
+            _log STEP "_setup_variables: loaded $config"
         fi
     done
 
@@ -414,7 +460,9 @@ _setup_variables() {
     # Use central lazy identity initialization
     _ensure_identity
 
-    csm_network="${CSM_NET_NAME:-csm_network}"
+    csm_net_external="${CSM_NET_EXTERNAL:-external_edge}"
+    csm_net_internal="${CSM_NET_INTERNAL:-internal_only}"
+    csm_network="$csm_net_external"
     csm_version="${CSM_VERSION:-unknown}"
 }
 
@@ -498,17 +546,17 @@ stack_fix_perms() {
 
     # Standard directories: 2770 + setgid. Prune appdata/certs/.secrets to skip descent.
     find "$target" \
-        \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+        -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
         -o -type d -exec chmod 2770 {} +
 
     # Config/data files: 660. Same prune exclusions.
     find "$target" \
-        \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+        -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
         -o -type f ! -name '*.sh' -exec chmod 660 {} +
 
     # Shell scripts: 770 (group-executable).
     find "$target" \
-        \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+        -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
         -o -type f -name '*.sh' -exec chmod 770 {} +
 
     # .secrets: directory 700, files 600.
@@ -523,8 +571,15 @@ stack_fix_perms() {
         -o -path '*/certs/*' -type f -exec chmod 600 {} +
 
     # Ownership. Only attempt chown when running as root (system install / sudo).
+    # Prune appdata/certs/.secrets so container-owned files keep their UIDs,
+    # matching the chmod exclusions above.
     if [[ "$(id -u)" -eq 0 ]]; then
-        chown -R "${csm_uid}:${csm_gid}" "$target" 2>/dev/null \
+        # -h: operate on symlinks themselves, never dereference them. Without it,
+        # a symlink planted in the tree (e.g. -> /etc/shadow) would have its
+        # TARGET chowned to the csm user when this runs as root.
+        find "$target" \
+            -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
+            -o -exec chown -h "${csm_uid}:${csm_gid}" {} + 2>/dev/null \
             || _log WARN "chown failed on ${ylw}$target${rst}"
     else
         _log WARN "Not running as root — skipping chown. Re-run with sudo to fix ownership."
@@ -535,6 +590,10 @@ stack_fix_perms() {
 
 _require_name() {
     if [[ -z "${1:-}" ]]; then _log EXIT "Stack name is required."; fi
+    # Strict allowlist: blocks path traversal ('/', '..'), hidden names, and shell metacharacters.
+    if [[ ! "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        _log EXIT "Invalid stack name '${cyn}$1${rst}': must start with a letter or digit and contain only letters, digits, '_', '.', '-'."
+    fi
     _log STEP "_require_name: ${1:-}"
     echo "${1:-}"
 }
@@ -598,11 +657,9 @@ _detect_scope() {
             scope="swarm"
             return 0
         fi
-        if _has_swarm_ingress; then
-            _log STEP "_detect_scope: ingress network found -> swarm"
-            scope="swarm"
-            return 0
-        fi
+        # Note: the presence of a swarm ingress network is a node-wide signal,
+        # not a per-stack one — undeployed stacks default to local. Use a
+        # .swarm marker file to force swarm scope for a new stack.
     else
         _log STEP "_detect_scope: swarm inactive -> local"; scope="local"
         return 0
@@ -733,7 +790,7 @@ stack_backup() {
     stack_name="${stack_name%/}"
 
     ts="$(date +%Y%m%d_%H%M%S)"
-    backup_dir="${csm_dir}/.backups/${stack_name}"
+    backup_dir="${csm_backups}/${stack_name}"
     backup_file="${backup_dir}/${stack_name}_${ts}.tar.gz"
 
     mkdir -p "$backup_dir"
@@ -742,6 +799,19 @@ stack_backup() {
     else
         _log FAIL "Backup failed: ${ylw}$backup_file${rst}"
         return 1
+    fi
+
+    # Retention: prune backups older than CSM_BACKUP_MAX_AGE days (0 = keep forever).
+    local max_age="${CSM_BACKUP_MAX_AGE:-30}"
+    if [[ ! "$max_age" =~ ^[0-9]+$ ]]; then
+        _log WARN "Invalid CSM_BACKUP_MAX_AGE '${ylw}$max_age${rst}', using 30."
+        max_age=30
+    fi
+    if (( max_age > 0 )); then
+        local pruned
+        pruned="$(find "$backup_dir" -maxdepth 1 -type f -name "${stack_name}_*.tar.gz" \
+            -mtime "+${max_age}" -print -delete | wc -l)"
+        (( pruned > 0 )) && _log INFO "Pruned ${ylw}$pruned${rst} backup(s) older than ${ylw}$max_age${rst} days."
     fi
 }
 
@@ -815,6 +885,40 @@ stack_purge() {
 # STACK OPERATIONS (public)
 # =============================================================================
 
+# Safely export KEY=VALUE pairs from an .env file WITHOUT evaluating shell code.
+# Sourcing .env directly would execute command substitutions with the caller's
+# privileges (root under sudo) — a code-execution vector for cloned stacks.
+_load_stack_env() {
+    local env_file="$1" line key value
+    [[ -f "$env_file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"                                   # strip CRLF
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        line="${line#export }"                                 # tolerate 'export KEY=...'
+        if [[ "$line" != *=* ]]; then
+            _log WARN "Skipping malformed line in ${ylw}$env_file${rst}: ${line}"
+            continue
+        fi
+        key="${line%%=*}"
+        value="${line#*=}"
+        if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            # Strip one layer of matching surrounding quotes (plus any trailing
+            # inline comment); never evaluate the value. Note: values are
+            # line-based, matching compose env-file semantics (no multiline).
+            if [[ "$value" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
+                || [[ "$value" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+                value="${BASH_REMATCH[1]}"
+            else
+                value="${value%%[[:space:]]#*}"                 # strip inline comment
+                value="${value%"${value##*[![:space:]]}"}"      # rtrim trailing ws
+            fi
+            export "$key=$value"
+        else
+            _log WARN "Skipping invalid variable name in ${ylw}$env_file${rst}: ${key}"
+        fi
+    done < "$env_file"
+}
+
 stack_ops() {
     local action stack_name file
     action="$1"
@@ -827,11 +931,7 @@ stack_ops() {
         start|up)
             case "$scope" in
                 swarm)
-                    if [ -f "$stack_dir/.env" ]; then
-                        set -a
-                        source <(sed -e 's/\r$//' "$stack_dir/.env")
-                        set +a
-                    fi
+                    _load_stack_env "$stack_dir/.env"
                     if docker stack deploy --detach=true -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' started."
                     else
@@ -964,6 +1064,13 @@ secret_dispatch() {
     esac
 }
 
+_require_secret_name() {
+    # Docker-secret-compatible allowlist: blocks path traversal ('/', '..'), and shell metacharacters.
+    if [[ ! "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        _log EXIT "Invalid secret name '${cyn}${1:-}${rst}': must start with a letter or digit and contain only letters, digits, '_', '.', '-'."
+    fi
+}
+
 _safe_secret() {
     local secret_file value old_umask rc
     secret_file="${1:-}"
@@ -1007,6 +1114,7 @@ secret_create() {
     local name secret_file
     name="${1:-}"
     if [[ ! "$name" =~ [^[:space:]] ]]; then _log EXIT "Secret name cannot be empty."; fi
+    _require_secret_name "$name"
     secret_file="${csm_secrets}/${name}.secret"
 
     if [[ ! -d "$csm_secrets" ]]; then
@@ -1066,9 +1174,9 @@ secret_create() {
 secret_remove() {
     local name secret_file
     name="${1:-}"
-    secret_file="${csm_secrets}/${name}.secret"
-
     if [[ ! -n "$name" ]]; then _log EXIT "Secret name is required."; fi
+    _require_secret_name "$name"
+    secret_file="${csm_secrets}/${name}.secret"
 
     _detect_swarm || _log EXIT "Swarm must be active to remove Docker secrets."
 
@@ -1441,18 +1549,45 @@ stack_ps() {
     #     printf "%s\t%s%s%s\t%s\t%s\n" "$id" "$cyn" "$name" "$rst" "$status" "$ports"
     # done < <("$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" | sort -k2,2)
 
-    # Swarm services/tasks
+    # Swarm services/tasks. Batched: one `service ls` + one `service inspect` +
+    # one `service ps` call total, then grouped locally by stack — instead of a
+    # `docker stack ps` per stack (N+1). (The old code called `docker service ps`
+    # with a *stack* name, which never matched a service.)
     if [[ "${swarm_active:-false}" == "true" ]]; then
-        local services
-        services="$(_get_swarm_stacks)"
-        if [[ -n "$services" ]]; then
-            echo ""
-            echo "${bld}SWARM STACKS${rst}"
-            while IFS= read -r svc; do
-                printf "%s%s%s\n" "${mgn}" "$svc" "${rst}"
-                docker service ps "$svc" --no-trunc --format "table {{.Name}}\t{{.CurrentState}}\t{{.Node}}\t{{.DesiredState}}" 2>/dev/null | \
-                    tail -n +2 | sed 's/^/    /' || true
-            done <<< "$services"
+        local sids
+        sids="$(docker service ls -q 2>/dev/null)"
+        if [[ -n "$sids" ]]; then
+            # shellcheck disable=SC2086  # word-splitting the id list is intended
+            local svc stk task rest
+            declare -A _stack_of_svc=() _tasks_by_stack=()
+
+            # service full-name -> stack namespace (one inspect call for all)
+            while IFS=$'\t' read -r svc stk; do
+                [[ -n "$svc" ]] && _stack_of_svc["$svc"]="$stk"
+            done < <(docker service inspect \
+                        --format '{{.Spec.Name}}{{"\t"}}{{index .Spec.Labels "com.docker.stack.namespace"}}' \
+                        $sids 2>/dev/null)
+
+            # all tasks in one call; bucket each under its stack
+            while IFS=$'\t' read -r task rest; do
+                [[ -n "$task" ]] || continue
+                svc="${task%.*}"                               # drop .slot/.nodeid
+                stk="${_stack_of_svc[$svc]:-}"
+                [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
+                _tasks_by_stack["$stk"]+="    ${task}"$'\t'"${rest}"$'\n'
+            done < <(docker service ps $sids --no-trunc \
+                        --format '{{.Name}}{{"\t"}}{{.CurrentState}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}' \
+                        2>/dev/null)
+
+            if [[ ${#_tasks_by_stack[@]} -gt 0 ]]; then
+                echo ""
+                echo "${bld}SWARM STACKS${rst}"
+                while IFS= read -r stk; do
+                    [[ -n "$stk" ]] || continue
+                    printf "%s%s%s\n" "${mgn}" "$stk" "${rst}"
+                    printf "%s" "${_tasks_by_stack[$stk]}"
+                done < <(printf '%s\n' "${!_tasks_by_stack[@]}" | sort)
+            fi
         fi
     fi
 }
@@ -1526,6 +1661,45 @@ manage_config() {
 # =============================================================================
 # TEMPLATE MANAGEMENT (public, stub)
 # =============================================================================
+
+# Derive a template repository URL from the stored primitives. Full URLs are
+# computed in code (never stored in / sourced from user.conf) so config only
+# holds safe primitives. This is the safe replacement for the old deferred
+# ${...} CSM_TEMPLATE_*_URL/_RAW config values. Ready for the future
+# 'templates' feature.
+#   Usage: _template_url [source] [kind]
+#     source: gitlab|codeberg|github   (default: CSM_TEMPLATE_SOURCE)
+#     kind:   web|raw                  (default: raw)
+_template_url() {
+    local src="${1:-${CSM_TEMPLATE_SOURCE:-gitlab}}" kind="${2:-raw}"
+    local branch="${CSM_TEMPLATE_BRANCH:-main}"
+    local repo="${CSM_TEMPLATE_REPO_NAME:-csm_templates}"
+    local owner
+    case "$src" in
+        gitlab)
+            owner="${CSM_TEMPLATE_GITLAB_OWNER:-techtinker}"
+            case "$kind" in
+                web) printf 'https://gitlab.com/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://gitlab.com/%s/%s/-/raw/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_template_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        codeberg)
+            owner="${CSM_TEMPLATE_CODEBERG_OWNER:-techtinker}"
+            case "$kind" in
+                web) printf 'https://codeberg.org/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://codeberg.org/%s/%s/raw/branch/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_template_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        github)
+            owner="${CSM_TEMPLATE_GITHUB_OWNER:-techtinker-homelab}"
+            case "$kind" in
+                web) printf 'https://github.com/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://raw.githubusercontent.com/%s/%s/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_template_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        *)  _log WARN "_template_url: unknown source '${src}'"; return 1 ;;
+    esac
+}
 
 manage_template() {
     _log WARN "The 'templates' command is not yet implemented."

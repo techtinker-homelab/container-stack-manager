@@ -1,4 +1,7 @@
 # 'dozzle' docker compose created to work with - https://gitlab.com/techtinker/container-stack-manager
+# CSM built-in network names, use either or both as necessary:
+#   external_edge  - edge/ingress-facing network
+#   internal_only  - internal-only, no internet access
 
 networks:
   internal_only:
@@ -20,10 +23,20 @@ services:
       password: password
     deploy:
       mode: global
-    # labels:
-    #   traefik.enable: "true"
-    #   traefik.http.routers.dozzle.entrypoints: webnonsec
-    #   traefik.http.routers.dozzle.tls.certresolver: letsencrypt
-    #   traefik.http.routers.dozzle.rule: Host(`dozzle.${var_domain1}`)
-    #   traefik.http.routers.dozzle.service: dozzle
-    #   traefik.http.services.dozzle.loadbalancer.server.port: "8080"
+      labels:
+        # Traefik reverse proxy config labels
+        - traefik.enable=true
+        - traefik.swarm.network=internal_only
+        - traefik.http.routers.dozzle.entrypoints=websecure
+        - traefik.http.routers.dozzle.tls=true
+        - traefik.http.routers.dozzle.tls.certresolver=letsencrypt
+        - traefik.http.routers.dozzle.rule=Host(`dozzle.lan.${var_domain}`) # LAN accessible only
+        # - traefik.http.routers.dozzle.rule=Host(`dozzle.lan.${var_domain}`) || Host(`dozzle.${var_domain}`)
+        - traefik.http.services.dozzle.loadbalancer.server.port=8080
+        # Homepage config labels
+        - homepage.group=Core
+        - homepage.name=dozzle
+        - homepage.icon=dozzle.png
+        - homepage.href=https://dozzle.lan.${var_domain}/
+        - homepage.description=homelab dashboard
+        - homepage.siteMonitor=https://dozzle.lan.${var_domain}/
