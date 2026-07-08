@@ -327,7 +327,7 @@ _ensure_csm_state() {
     fi
 
     _detect_runtime          # sets csm_cmd (lazy inside)
-    _detect_swarm            # sets swarm_active + swarm_state (lazy inside)
+    _detect_swarm || true    # sets swarm_active + swarm_state; non-zero when swarm is inactive
 
     if [[ "${swarm_active}" == "true" ]]; then
         swarm_stacks="$(_get_swarm_stacks)"
