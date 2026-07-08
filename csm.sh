@@ -1123,7 +1123,7 @@ secret_create() {
     secret_file="${csm_secrets}/${name}.secret"
 
     if [[ ! -d "$csm_secrets" ]]; then
-        _log EXIT "Secrets directory not found: ${ylw}$csm_secrets${rst}. Unable to create backup secret."
+        _log EXIT "Secrets directory not found: '${ylw}$csm_secrets${rst}'. Unable to create backup secret."
     fi
 
     _detect_swarm || _log EXIT "Swarm must be active to create Docker secrets."
@@ -1135,7 +1135,7 @@ secret_create() {
     if [[ -f "$secret_file" ]]; then
         _secret_validate_file "$secret_file"
         docker secret create "$name" "$secret_file" \
-            && _log PASS "Docker secret '${cyn}$name${rst}' created from ${ylw}$secret_file${rst}." \
+            && _log PASS "Docker secret '${cyn}$name${rst}' created from '${ylw}$secret_file${rst}'" \
             || _log EXIT "Failed to create Docker secret '${cyn}$name${rst}' from file."
         return 0
     fi
@@ -1151,8 +1151,8 @@ secret_create() {
         fi
 
         docker secret create "$name" "$secret_file" \
-            && _log PASS "Docker secret '${cyn}$name${rst}' created from stdin (saved to ${ylw}$secret_file${rst})." \
-            || { rm -f "$secret_file"; _log EXIT "Failed to create Docker secret '${cyn}$name${rst}'."; }
+            && _log PASS "Docker secret '${cyn}$name${rst}' created from stdin, saved to '${ylw}$secret_file${rst}'" \
+            || { rm -f "$secret_file"; _log EXIT "Failed to create Docker secret '${cyn}$name${rst}'"; }
         return 0
     fi
 
@@ -1394,7 +1394,7 @@ stack_list() {
             cut -d= -f2 |
             sort -u |
             tr '\n' ' '
-        )"
+        )" || true
 
         # Expensive port precomputes — only if user wants ports
         declare -A local_project_ports=()
@@ -1512,8 +1512,19 @@ stack_list() {
 }
 
 stack_ps() {
-    local stack_name="${1:-}"
-    _log STEP "stack_ps: listing containers ${stack_name:+ for $stack_name}"
+    local show_all=false
+    local stack_name=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -a|a|--all) show_all=true ;;
+            "")         ;;
+            *)          [[ -z "$stack_name" ]] && stack_name="$1" ;;
+        esac
+        shift
+    done
+
+    _log STEP "stack_ps: listing containers${stack_name:+ for $stack_name}${show_all:+ (all)}"
 
     _ensure_csm_state   # ensure csm_cmd, swarm_active etc. are populated
 
@@ -1523,18 +1534,22 @@ stack_ps() {
         case "$scope" in
             local)
                 local file="$(_require_compose "$stack_name")"
-                if [[ -z "$("$csm_cmd" compose -f "$file" ps --quiet 2>/dev/null)" ]]; then
+                local ps_flags=()
+                [[ "$show_all" == true ]] && ps_flags=(--all)
+                if [[ -z "$("$csm_cmd" compose -f "$file" ps --quiet "${ps_flags[@]}" 2>/dev/null)" ]]; then
                     _log INFO "No running containers for stack '${cyn}$stack_name${rst}'."
                 else
-                    "$csm_cmd" compose -f "$file" ps
+                    "$csm_cmd" compose -f "$file" ps "${ps_flags[@]}"
                 fi
                 ;;
             swarm)
                 _detect_swarm
+                local swarm_filter=()
+                [[ "$show_all" != true ]] && swarm_filter=(--filter "desired-state=running")
                 local swarm_ps_output
-                swarm_ps_output="$(docker stack ps "$stack_name" 2>/dev/null)"
+                swarm_ps_output="$(docker stack ps "${swarm_filter[@]}" "$stack_name" 2>/dev/null)"
                 if [[ -z "$swarm_ps_output" || "$(printf '%s\n' "$swarm_ps_output" | wc -l)" -le 1 ]]; then
-                    _log INFO "No tasks found for swarm stack '${cyn}$stack_name${rst}'."
+                    _log INFO "No running tasks for swarm stack '${cyn}$stack_name${rst}'."
                 else
                     printf '%s\n' "$swarm_ps_output"
                 fi
@@ -1544,10 +1559,12 @@ stack_ps() {
     fi
 
     # All containers
+    local ps_all_flag=()
+    [[ "$show_all" == true ]] && ps_all_flag=(--all)
     local container_data
-    container_data="$("$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | sort -k2,2)"
+    container_data="$("$csm_cmd" ps "${ps_all_flag[@]}" --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | sort -k2,2)"
     if [[ -z "$container_data" ]]; then
-        _log INFO "No containers found."
+        _log INFO "No running containers found."
     else
         printf '%s\n' "$container_data" \
             | awk 'BEGIN { FS="\t"; OFS="\t" } {
@@ -1558,20 +1575,6 @@ stack_ps() {
             }' \
             | _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS"
     fi
-
-    # # TODO: Needs testing; while loops are slower than `sed` but more portable.
-    # while IFS=$'\t' read -r id name status ports; do
-    #     # Clean ports (Bash string replacement)
-    #     ports="${ports//0.0.0.0:/}"
-    #     ports="${ports//[::]:/}"
-    #     ports="${ports//->[0-9]+\/[a-z]+ /}"
-
-    #     # Color status
-    #     if [[ "$status" == *"unhealthy"* ]]; then status="${red}unhealthy${rst}"; fi
-    #     if [[ "$status" == *"healthy"* ]]; then status="${grn}healthy${rst}"; fi
-
-    #     printf "%s\t%s%s%s\t%s\t%s\n" "$id" "$cyn" "$name" "$rst" "$status" "$ports"
-    # done < <("$csm_cmd" ps --all --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" | sort -k2,2)
 
     # Swarm services/tasks. Batched: one `service ls` + one `service inspect` +
     # one `service ps` call total, then grouped locally by stack — instead of a
@@ -1592,14 +1595,16 @@ stack_ps() {
                         --format '{{.Spec.Name}}{{"\t"}}{{index .Spec.Labels "com.docker.stack.namespace"}}' \
                         $sids 2>/dev/null)
 
-            # all tasks in one call; bucket each under its stack
+            # tasks in one call; default: running only; with --all: full history
+            local task_filter=()
+            [[ "$show_all" != true ]] && task_filter=(--filter "desired-state=running")
             while IFS=$'\t' read -r task rest; do
                 [[ -n "$task" ]] || continue
                 svc="${task%.*}"                               # drop .slot/.nodeid
                 stk="${_stack_of_svc[$svc]:-}"
                 [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
                 _tasks_by_stack["$stk"]+="    ${task}"$'\t'"${rest}"$'\n'
-            done < <(docker service ps $sids --no-trunc \
+            done < <(docker service ps $sids "${task_filter[@]}" --no-trunc \
                         --format '{{.Name}}{{"\t"}}{{.CurrentState}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}' \
                         2>/dev/null)
 
@@ -1847,7 +1852,7 @@ ${bld}Information:${rst}
     i  | inspect  <stack>       Inspect stack configuration
     l  | ls | list [flags]      List all stacks (default: no ports, use -p/--ports to show)
     s  | status   <stack>       Show container/service status for a stack
-    ps            [stack]       List all containers (formatted, colorized)
+    ps            [stack] [-a]  List running containers; -a/a/--all shows all
     net           [action]      Network info: host | inspect [name] | list
     t  | template [action]      Template management (not yet implemented)
     v  | verify   <stack>       Validate compose.yml syntax
