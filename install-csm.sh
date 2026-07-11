@@ -15,10 +15,26 @@ set -euo pipefail
 # - Setting up directories, files, and symlinks
 
 # =============================================================================
+# ENSURE SCRIPT NOT SOURCED
+# =============================================================================
+
+# Enforce Bash; define script path/file on first run
+if [[ -n "${BASH_VERSION:-}" ]]; then
+    script_path="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" || "${BASH_SOURCE}")")" && pwd)"
+    script_file="$(basename "${BASH_SOURCE[0]}")"
+    readonly script_path script_file
+else
+    echo "ERROR: This installer must be executed with Bash." >&2
+    echo "Run: bash ${0}  (or ./${0})" >&2
+    exit 1
+fi
+
+# =============================================================================
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.7.9"
+# Single source of truth for the release version; bump by editing VERSION.
+csm_version="$(<"${script_path}/VERSION")"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -38,21 +54,6 @@ elif [[ "$target_user" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
     user_home="$(eval echo "~$target_user" 2>/dev/null)"
 fi
 user_home="${user_home:-$HOME}"
-
-# =============================================================================
-# ENSURE SCRIPT NOT SOURCED
-# =============================================================================
-
-# Enforce Bash; define script path/file on first run
-if [[ -n "${BASH_VERSION:-}" ]]; then
-    script_path="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" || "${BASH_SOURCE}")")" && pwd)"
-    script_file="$(basename "${BASH_SOURCE[0]}")"
-    readonly script_path script_file
-else
-    echo "ERROR: This installer must be executed with Bash." >&2
-    echo "Run: bash ${0}  (or ./${0})" >&2
-    exit 1
-fi
 
 # =============================================================================
 # REQUIRED SETUP VARIABLE VALUES
