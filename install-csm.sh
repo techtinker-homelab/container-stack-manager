@@ -33,8 +33,19 @@ fi
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-# Single source of truth for the release version; bump by editing VERSION.
-csm_version="$(<"${script_path}/VERSION")"
+# If install-csm.sh was downloaded standalone, bootstrap it from the core repo instead — GitLab then GitHub.
+if [[ -f "${script_path}/VERSION" ]]; then
+    csm_version="$(<"${script_path}/VERSION")"
+else
+    csm_version="$(
+        curl -fsSL --max-time 15 \
+            "https://gitlab.com/techtinker/container-stack-manager/-/raw/main/VERSION" 2>/dev/null \
+        || curl -fsSL --max-time 15 \
+            "https://raw.githubusercontent.com/techtinker-homelab/container-stack-manager/main/VERSION" 2>/dev/null \
+        || true
+    )"
+    csm_version="${csm_version:-unknown}"
+fi
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -62,7 +73,6 @@ user_home="${user_home:-$HOME}"
 # NOTE: Change these to work on your intended container host
 var_defaults() {
     CSM_VERSION="${csm_version:-${CSM_VERSION:-undefined}}"
-    CSM_REPO_PATH="${CSM_REPO_PATH:-${script_path}}"
     CSM_SYSTEM_INSTALL="${CSM_SYSTEM_INSTALL:-${system_mode:-0}}"
 
     # Container runtime (docker or podman, leave blank to choose during installation)
@@ -83,6 +93,15 @@ var_defaults() {
     CSM_SECRETS="${CSM_DIR}/.secrets"
     CSM_TEMPLATES="${CSM_DIR}/.templates"
 
+    # CSM_REPO_PATH: prefer a real checkout, fall back to a persistent cache dir.
+    if [[ -z "${CSM_REPO_PATH:-}" ]]; then
+        if [[ -d "${script_path}/.git" || -f "${script_path}/csm.sh" ]]; then
+            CSM_REPO_PATH="${script_path}"
+        else
+            CSM_REPO_PATH="${CSM_CONFIGS}/.source"
+        fi
+    fi
+
     # File templates
     CSM_CORE_FILE="csm.sh"
     CSM_ENV_LOCAL="local.env"
@@ -90,6 +109,12 @@ var_defaults() {
     CSM_YML_LOCAL="local.yml"
     CSM_YML_SWARM="swarm.yml"
     CSM_CONF_FILE="user.conf"
+    CSM_CORE_SOURCE="${CSM_CORE_SOURCE:-gitlab}"
+    CSM_CORE_REPO_NAME="${CSM_CORE_REPO_NAME:-container-stack-manager}"
+    CSM_CORE_BRANCH="${CSM_CORE_BRANCH:-main}"
+    CSM_CORE_GITLAB_OWNER="${CSM_CORE_GITLAB_OWNER:-techtinker}"
+    CSM_CORE_GITHUB_OWNER="${CSM_CORE_GITHUB_OWNER:-techtinker-homelab}"
+    CSM_CORE_CODEBERG_OWNER="${CSM_CORE_CODEBERG_OWNER:-techtinker}"
 
     # Container orchestration settings
     CSM_BACKUP_MAX_AGE=30
@@ -286,6 +311,8 @@ _load_conf() {
         CSM_TEMPLATE_SOURCE CSM_TEMPLATE_BRANCH CSM_TEMPLATE_REPO_NAME
         CSM_TEMPLATE_UPDATE_INTERVAL
         CSM_TEMPLATE_GITLAB_OWNER CSM_TEMPLATE_CODEBERG_OWNER CSM_TEMPLATE_GITHUB_OWNER
+        CSM_CORE_SOURCE CSM_CORE_BRANCH CSM_CORE_REPO_NAME
+        CSM_CORE_GITLAB_OWNER CSM_CORE_CODEBERG_OWNER CSM_CORE_GITHUB_OWNER
     )
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
@@ -464,6 +491,12 @@ _vars_setup() {
         CSM_TEMPLATE_GITLAB_OWNER
         CSM_TEMPLATE_CODEBERG_OWNER
         CSM_TEMPLATE_GITHUB_OWNER
+        CSM_CORE_SOURCE
+        CSM_CORE_BRANCH
+        CSM_CORE_REPO_NAME
+        CSM_CORE_GITLAB_OWNER
+        CSM_CORE_CODEBERG_OWNER
+        CSM_CORE_GITHUB_OWNER
     )
 
     # Snapshot the pre-source default derivation so we can tell "stale default"
@@ -1064,6 +1097,104 @@ _install_file() {
     fi
 }
 
+# =============================================================================
+# STANDALONE SOURCE FETCH (no git clone required)
+# =============================================================================
+
+# Derive a raw-file base URL for the core CSM repo.
+#   Usage: _core_url [source] [kind]
+#     source: gitlab|codeberg|github   (default: CSM_CORE_SOURCE)
+#     kind:   web|raw                  (default: raw)
+_core_url() {
+    local src="${1:-${CSM_CORE_SOURCE:-gitlab}}" kind="${2:-raw}"
+    local branch="${CSM_CORE_BRANCH:-main}"
+    local repo="${CSM_CORE_REPO_NAME:-container-stack-manager}"
+    local owner
+    case "$src" in
+        gitlab)
+            owner="${CSM_CORE_GITLAB_OWNER:-techtinker}"
+            case "$kind" in
+                web) printf 'https://gitlab.com/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://gitlab.com/%s/%s/-/raw/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_core_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        codeberg)
+            owner="${CSM_CORE_CODEBERG_OWNER:-techtinker}"
+            case "$kind" in
+                web) printf 'https://codeberg.org/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://codeberg.org/%s/%s/raw/branch/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_core_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        github)
+            owner="${CSM_CORE_GITHUB_OWNER:-techtinker-homelab}"
+            case "$kind" in
+                web) printf 'https://github.com/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://raw.githubusercontent.com/%s/%s/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_core_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        *)  _log WARN "_core_url: unknown source '${src}'"; return 1 ;;
+    esac
+}
+
+_verify_download() {
+    local path="$1"
+    if [[ ! -s "$path" ]]; then
+        _log WARN "_verify_download: empty download: $(basename "$path")"
+        rm -f "$path"
+        return 1
+    fi
+    if [[ "$path" == *.sh ]] && ! bash -n "$path" 2>/dev/null; then
+        _log WARN "_verify_download: syntax check failed: $(basename "$path")"
+        rm -f "$path"
+        return 1
+    fi
+    return 0
+}
+
+#   Usage: _fetch_core_file <filename> <dest>
+_fetch_core_file() {
+    local filename="$1" dest="$2"
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would fetch ${filename} from ${CSM_CORE_SOURCE:-gitlab} into ${dest}"
+        return 0
+    fi
+
+    local -a sources=("${CSM_CORE_SOURCE:-gitlab}")
+    [[ "${CSM_CORE_SOURCE:-gitlab}" != "github" ]] && sources+=("github")
+
+    local src base tmp
+    tmp="$(mktemp)"
+    for src in "${sources[@]}"; do
+        base="$(_core_url "$src" raw)" || continue
+        _log STEP "_fetch_core_file: trying ${src} for ${filename}"
+        if curl -fsSL --max-time 15 "${base}/${filename}" -o "$tmp" 2>/dev/null && _verify_download "$tmp"; then
+            mkdir -p "$(dirname "$dest")"
+            mv -f "$tmp" "$dest"
+            _log STEP "_fetch_core_file: fetched ${filename} from ${src}"
+            return 0
+        fi
+    done
+    rm -f "$tmp"
+    _log WARN "_fetch_core_file: failed to fetch ${filename} from any source"
+    return 1
+}
+
+_ensure_core_source() {
+    if [[ "$CSM_REPO_PATH" == "$script_path" ]]; then
+        return 0
+    fi
+
+    _log STEP "_ensure_core_source: populating ${CSM_REPO_PATH} from ${CSM_CORE_SOURCE:-gitlab}"
+    [[ "$dry_run" == 1 ]] || mkdir -p "$CSM_REPO_PATH"
+
+    local f
+    for f in VERSION install-csm.sh "${file_list[@]}"; do
+        [[ -f "${CSM_REPO_PATH}/${f}" ]] && continue
+        _fetch_core_file "$f" "${CSM_REPO_PATH}/${f}" \
+            || _log EXIT "Could not fetch required file '${f}' from ${CSM_CORE_SOURCE:-gitlab}/github. Check network connectivity, or set CSM_REPO_PATH to an existing checkout."
+    done
+}
+
 _setup_folders() {
     _log STEP "_setup_folders: initializing directory structure at ${CSM_DIR}"
 
@@ -1086,6 +1217,8 @@ _setup_folders() {
 _setup_files() {
     _log STEP "_setup_files: installing required files in ${csm_configs}"
 
+    _ensure_core_source
+
     for file in "${file_list[@]}"; do
         # Set appropriate permissions based on file type
         if [[ "$file" == "${CSM_CORE_FILE}" ]]; then
@@ -1093,7 +1226,7 @@ _setup_files() {
         else
             file_mode="$mode_conf"
         fi
-        src_file="${script_path}/${file}"
+        src_file="${CSM_REPO_PATH}/${file}"
         if [[ ! -f "$src_file" ]]; then src_file="/dev/null"; fi
         _install_file "$src_file" "${csm_configs}" "$file_mode"
     done

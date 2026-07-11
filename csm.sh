@@ -408,6 +408,8 @@ _load_conf() {
         CSM_TEMPLATE_SOURCE CSM_TEMPLATE_BRANCH CSM_TEMPLATE_REPO_NAME
         CSM_TEMPLATE_UPDATE_INTERVAL
         CSM_TEMPLATE_GITLAB_OWNER CSM_TEMPLATE_CODEBERG_OWNER CSM_TEMPLATE_GITHUB_OWNER
+        CSM_CORE_SOURCE CSM_CORE_BRANCH CSM_CORE_REPO_NAME
+        CSM_CORE_GITLAB_OWNER CSM_CORE_CODEBERG_OWNER CSM_CORE_GITHUB_OWNER
     )
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"                                   # strip CRLF
@@ -1828,12 +1830,79 @@ ALIAS
 # SELF-UPDATE
 # =============================================================================
 
+#   Usage: _core_url [source] [kind]
+_core_url() {
+    local src="${1:-${CSM_CORE_SOURCE:-gitlab}}" kind="${2:-raw}"
+    local branch="${CSM_CORE_BRANCH:-main}"
+    local repo="${CSM_CORE_REPO_NAME:-container-stack-manager}"
+    local owner
+    case "$src" in
+        gitlab)
+            owner="${CSM_CORE_GITLAB_OWNER:-techtinker}"
+            case "$kind" in
+                web) printf 'https://gitlab.com/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://gitlab.com/%s/%s/-/raw/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_core_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        codeberg)
+            owner="${CSM_CORE_CODEBERG_OWNER:-techtinker}"
+            case "$kind" in
+                web) printf 'https://codeberg.org/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://codeberg.org/%s/%s/raw/branch/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_core_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        github)
+            owner="${CSM_CORE_GITHUB_OWNER:-techtinker-homelab}"
+            case "$kind" in
+                web) printf 'https://github.com/%s/%s\n' "$owner" "$repo" ;;
+                raw) printf 'https://raw.githubusercontent.com/%s/%s/%s\n' "$owner" "$repo" "$branch" ;;
+                *)   _log WARN "_core_url: unknown kind '${kind}'"; return 1 ;;
+            esac ;;
+        *)  _log WARN "_core_url: unknown source '${src}'"; return 1 ;;
+    esac
+}
+
+_refresh_core_source() {
+    local repo_path="$1" f
+    local -a sources=("${CSM_CORE_SOURCE:-gitlab}")
+    [[ "${CSM_CORE_SOURCE:-gitlab}" != "github" ]] && sources+=("github")
+
+    for f in install-csm.sh VERSION; do
+        local tmp base src ok=0
+        tmp="$(mktemp)"
+        for src in "${sources[@]}"; do
+            base="$(_core_url "$src" raw)" || continue
+            if curl -fsSL --max-time 15 "${base}/${f}" -o "$tmp" 2>/dev/null \
+                && [[ -s "$tmp" ]] \
+                && { [[ "$f" != *.sh ]] || bash -n "$tmp" 2>/dev/null; }; then
+                mkdir -p "$repo_path"
+                mv -f "$tmp" "${repo_path}/${f}"
+                ok=1
+                break
+            fi
+        done
+        if [[ "$ok" != 1 ]]; then
+            rm -f "$tmp"
+            _log WARN "csm_update: could not refresh ${f} from ${CSM_CORE_SOURCE:-gitlab}/github; using existing copy if present."
+        fi
+    done
+}
+
 csm_update() {
     local repo_path="${CSM_REPO_PATH:-}"
     local installer=""
 
     if [[ -z "$repo_path" ]]; then
         _log EXIT "CSM_REPO_PATH is not set in ${ylw}user.conf${rst}. Re-run ${ylw}install-csm.sh${rst} to set it, then retry."
+    fi
+
+    if [[ -d "${repo_path}/.git" ]]; then
+        _log INFO "Refreshing ${ylw}${repo_path}${rst} via git pull..."
+        git -C "$repo_path" pull --ff-only \
+            || _log WARN "git pull in ${ylw}${repo_path}${rst} failed; continuing with what's currently on disk."
+    else
+        _log STEP "csm_update: no git checkout at ${repo_path}; refreshing install-csm.sh/VERSION over HTTPS"
+        _refresh_core_source "$repo_path"
     fi
 
     installer="${repo_path}/install-csm.sh"
