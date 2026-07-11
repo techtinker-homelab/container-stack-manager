@@ -1417,6 +1417,8 @@ stack_list() {
         fi
     done < <(find "$csm_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 | sort -z)
 
+    local data=""
+
     if [[ ${#valid_stacks[@]} -gt 0 ]]; then
         # Precompute running local projects (status) — cheap, always useful
         local running_projects=""
@@ -1448,7 +1450,6 @@ stack_list() {
             fi
         fi
 
-        local data=""
         for dir_name in "${valid_stacks[@]}"; do
             local stack_dir scope ports status_label
             stack_dir="${csm_dir}/${dir_name}"
@@ -1494,32 +1495,36 @@ stack_list() {
             # Add to data
             data+="${scope_field}"$'\t'"${name}"$'\t'"${status}"$'\t'"${ports_field}"$'\n'
         done
+    fi
 
-        # Add unmanaged projects (expensive — only if requested)
-        if [[ "$show_unmanaged" == true ]]; then
-            local all_projects=""
-            all_projects="$(
+    # Add unmanaged projects (expensive — only if requested). Independent of
+    # whether any managed stacks were found, so unmanaged projects still show
+    # up on a host with an empty (or freshly wiped) stacks directory.
+    if [[ "$show_unmanaged" == true ]]; then
+        local all_projects=""
+        all_projects="$(
+            {
                 {
-                    {
-                        $csm_cmd compose ls --all --format json 2>/dev/null |
-                        jq -r '.[]?.Name // empty' 2>/dev/null
-                    } || {
-                        $csm_cmd compose ls --format 'table {{.Name}}' 2>/dev/null | tail -n +2
-                    }
-                } | tr '\n' ' '
-            )"
+                    $csm_cmd compose ls --all --format json 2>/dev/null |
+                    jq -r '.[]?.Name // empty' 2>/dev/null
+                } || {
+                    $csm_cmd compose ls --format 'table {{.Name}}' 2>/dev/null | tail -n +2
+                }
+            } | tr '\n' ' '
+        )"
 
-            for proj in $all_projects; do
-                if [[ " ${valid_stacks[*]} " != *" $proj "* ]]; then
-                    scope="local (unmanaged)"
-                    status_label="unknown"
-                    ports=""
-                    name="$proj"
-                    data+="${scope}"$'\t'"${name}"$'\t'"${status_label}"$'\t'"${ports}"$'\n'
-                fi
-            done
-        fi
+        for proj in $all_projects; do
+            if [[ " ${valid_stacks[*]} " != *" $proj "* ]]; then
+                local scope="local (unmanaged)"
+                local status_label="unknown"
+                local ports=""
+                local name="$proj"
+                data+="${scope}"$'\t'"${name}"$'\t'"${status_label}"$'\t'"${ports}"$'\n'
+            fi
+        done
+    fi
 
+    if [[ -n "$data" ]]; then
         # Build header based on whether ports are displayed
         local header="SCOPE"$'\t'"NAME"$'\t'"STATUS"
         if [[ "$show_ports" == true ]]; then
