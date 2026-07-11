@@ -1814,10 +1814,10 @@ ALIAS
 }
 
 # =============================================================================
-# SELF-UPGRADE
+# SELF-UPDATE
 # =============================================================================
 
-csm_upgrade() {
+csm_update() {
     local repo_path="${CSM_REPO_PATH:-}"
     local installer=""
 
@@ -1901,8 +1901,8 @@ ${bld}Maintenance:${rst}
 ${bld}Options:${rst}
     -a | --aliases              Print shell aliases to eval in your shell rc
     -h | --help                 Show this help
-    -v | --version              Show version
-    --upgrade                   Re-run the installer to upgrade csm (sudo for system installs)
+    -v | --version               Show version
+    -v u | --version update      Re-run the installer to upgrade csm (sudo for system installs)
 
 ${bld}ls flags:${rst}
     -p | --ports                Show port mappings (requires port lookups)
@@ -1925,8 +1925,13 @@ main() {
     case "$cmd" in
         -a | --aliases)     _print_aliases; exit 0 ;;
         -h | *help | "")    show_help; exit 0 ;;
-        -v | --version)     echo "Container Stack Manager v-${mgn}${csm_version}${rst}"; exit 0 ;;
-        --upgrade)          csm_upgrade; exit 0 ;;
+        -v | --version)
+            case "${2:-}" in
+                u | update) csm_update ;;
+                *)          echo "Container Stack Manager v-${mgn}${csm_version}${rst}" ;;
+            esac
+            exit 0
+            ;;
     esac
 
     _check_prereqs
