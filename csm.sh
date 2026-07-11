@@ -606,12 +606,35 @@ _get_stack_dir() {
     echo "$dir"
 }
 
+# Returns the first compose file found, in priority order.
+# Falls back to any *-compose.yaml/yml file and creates a compose.yaml symlink
+# so bare docker/podman compose commands still work in that directory.
+_find_compose_file() {
+    local dir="$1" f
+    # compose.yaml/yml have no prefix — not matched by the glob below
+    for f in compose.yaml compose.yml; do
+        [[ -f "$dir/$f" ]] && echo "$dir/$f" && return 0
+    done
+    # *-compose.yaml/yml catches docker-compose.*, podman-compose.*, appname-compose.*
+    for f in "$dir"/*-compose.yaml "$dir"/*-compose.yml; do
+        [[ -f "$f" ]] || continue
+        # Create a compose.yaml symlink so bare docker/podman compose commands work
+        if [[ ! -e "$dir/compose.yaml" ]]; then
+            ln -sf "$(basename "$f")" "$dir/compose.yaml" 2>/dev/null \
+                && _log STEP "_find_compose_file: created compose.yaml -> $(basename "$f")"
+        fi
+        echo "$f" && return 0
+    done
+    return 1
+}
+
 _require_compose() {
-    local stack_name file
+    local stack_name stack_dir file
     stack_name="$(_require_name "${1:-}")"
-    file="${csm_dir}/${stack_name}/compose.yml"
-    _log STEP "_require_compose: checking $file"
-    if [[ ! -f "$file" ]]; then _log EXIT "Compose file not found: ${ylw}$file${rst}"; fi
+    stack_dir="${csm_dir}/${stack_name}"
+    _log STEP "_require_compose: searching $stack_dir"
+    file="$(_find_compose_file "$stack_dir")" \
+        || _log EXIT "No compose file found in ${ylw}$stack_dir${rst}"
     echo "$file"
 }
 
@@ -752,6 +775,9 @@ EOF
 
     _log STEP "stack_create: fixing permissions"
     _ensure_perms "$stack_dir"
+
+    # If a template wrote an appname-convention file, ensure the compose.yaml symlink now
+    _find_compose_file "$stack_dir" >/dev/null || true
 
     # Lock in the scope with a marker file
     _log STEP "stack_create: dropping .$target_scope marker file"
@@ -1376,7 +1402,7 @@ stack_list() {
     _log STEP "stack_list: scanning for stacks..."
     while IFS= read -r -d '' stack_dir; do
         local dir_name; dir_name="$(basename "$stack_dir")"
-        if [[ -f "${stack_dir}/compose.yml" || -f "${stack_dir}/docker-compose.yml" || -f "${stack_dir}/podman-compose.yml" ]]; then
+        if _find_compose_file "${stack_dir}" >/dev/null; then
             valid_stacks+=("$dir_name")
             _log STEP "stack_list: found valid stack: $dir_name"
         else
