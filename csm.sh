@@ -421,6 +421,7 @@ _load_conf() {
         for a in "${allowed[@]}"; do [[ "$key" == "$a" ]] && { ok=1; break; }; done
         if [[ "$ok" != 1 ]]; then
             _log WARN "_load_conf: ignoring unknown config key in ${ylw}$conf_file${rst}: ${key}"
+            _csm_conf_drift=1
             continue
         fi
         # Strip one layer of matching surrounding quotes (plus any trailing
@@ -442,6 +443,7 @@ _setup_variables() {
         "${script_dir}/user.conf"
         "${HOME}/.config/csm/user.conf"
     )
+    local _csm_conf_drift=0
 
     for config in "${config_files[@]}"; do
         if [[ -f "$config" ]]; then
@@ -449,6 +451,10 @@ _setup_variables() {
             _log STEP "_setup_variables: loaded $config"
         fi
     done
+
+    if [[ "$_csm_conf_drift" == 1 ]]; then
+        _log INFO "user.conf has deprecated/unrecognized keys — run ${ylw}csm -v u${rst} to migrate it to the current format."
+    fi
 
     # Directory variables (cheap)
     csm_dir="${CSM_DIR:-/srv/stacks}"

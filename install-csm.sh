@@ -18,7 +18,7 @@ set -euo pipefail
 # GLOBAL INSTALLATION VARIABLES, SET TO "1" VIA COMMAND OPTIONS
 # =============================================================================
 
-csm_version="0.7.7"
+csm_version="0.7.8"
 
 # Install operation flags
 dry_run="${DRY_RUN:-0}"
@@ -357,6 +357,68 @@ _write_conf() {
         chmod "$mode_conf" "$file_path"
     fi
     _log STEP "_write_conf: wrote ${#csm_var_order[@]} values to ${file_path}"
+}
+
+# Compares the keys actually present in an on-disk user.conf against the
+# current canonical list (csm_var_order) and offers to rewrite the file when
+# they've drifted (deprecated keys left over from an older version, or new
+# keys introduced since). Must run after _vars_setup, so every csm_var_order
+# variable already holds its current value (loaded from the file or default)
+# and _write_conf can safely regenerate the file from memory.
+_check_user_conf() {
+    local conf_file="$1"
+    [[ -f "$conf_file" ]] || return 0
+
+    local -a present_keys=()
+    local line key
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        line="${line#export }"
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        key="${key//[[:space:]]/}"
+        present_keys+=("$key")
+    done < "$conf_file"
+
+    local -a deprecated=() missing=()
+    local k v found
+    for k in "${present_keys[@]}"; do
+        found=0
+        for v in "${csm_var_order[@]}"; do [[ "$k" == "$v" ]] && { found=1; break; }; done
+        [[ "$found" == 0 ]] && deprecated+=("$k")
+    done
+    for v in "${csm_var_order[@]}"; do
+        found=0
+        for k in "${present_keys[@]}"; do [[ "$k" == "$v" ]] && { found=1; break; }; done
+        [[ "$found" == 0 ]] && missing+=("$v")
+    done
+
+    if [[ "${#deprecated[@]}" -eq 0 && "${#missing[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    _log WARN "${conf_file} does not match the current expected configuration:"
+    [[ "${#deprecated[@]}" -gt 0 ]] && _log WARN "  Deprecated keys (will be removed): ${deprecated[*]}"
+    [[ "${#missing[@]}" -gt 0 ]] && _log WARN "  Missing keys (will be added with defaults): ${missing[*]}"
+
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would rewrite ${conf_file} to match the current expected configuration"
+        return 0
+    fi
+
+    if [[ "$forced_mode" == 1 ]] || _confirm_yes "Rewrite ${conf_file} to match the current expected configuration (a backup will be kept)?"; then
+        local backup_dir="${CSM_BACKUPS:-$(dirname "$conf_file")}"
+        mkdir -p "$backup_dir" 2>/dev/null || true
+        local backup_file="${backup_dir}/user.conf-$(date +%Y%m%d_%H%M%S).bak"
+        if cp -f "$conf_file" "$backup_file" 2>/dev/null; then
+            _log STEP "Backed up old ${CSM_CONF_FILE} to ${backup_file}"
+        fi
+        _write_conf "$conf_file"
+        _log PASS "${conf_file} rewritten to match the current expected configuration."
+    else
+        _log INFO "Skipped rewriting ${conf_file}; deprecated keys will continue to be ignored."
+    fi
 }
 
 # =============================================================================
@@ -1287,6 +1349,7 @@ _remove_csm() {
 _update_csm() {
     local installer_version="${csm_version}"
     _vars_setup
+    _check_user_conf "${csm_configs}/${CSM_CONF_FILE}"
 
     _log INFO "Container Stack Manager updater starting..."
 
@@ -1367,6 +1430,7 @@ _update_csm() {
 _install_csm() {
     # Assign required variables
     _vars_setup
+    _check_user_conf "$csm_user_conf"
 
     _log INFO "Container Stack Manager v-${mgn}${CSM_VERSION}${rst} - installer starting"
 
