@@ -1645,18 +1645,20 @@ stack_ps() {
                 svc="${task%.*}"                               # drop .slot/.nodeid
                 stk="${_stack_of_svc[$svc]:-}"
                 [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
-                _tasks_by_stack["$stk"]+="    ${task}"$'\t'"${rest}"$'\n'
+                _tasks_by_stack["$stk"]+="${task}"$'\t'"${rest}"$'\n'
             done < <(docker service ps $sids "${task_filter[@]}" --no-trunc \
-                        --format '{{.Name}}{{"\t"}}{{.CurrentState}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}' \
+                        --format '{{.Name}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}{{"\t"}}{{.CurrentState}}' \
                         2>/dev/null)
 
             if [[ ${#_tasks_by_stack[@]} -gt 0 ]]; then
                 echo ""
                 echo "${bld}SWARM STACKS${rst}"
+                local task_header="NAME"$'\t'"NODE"$'\t'"DESIRED STATE"$'\t'"CURRENT STATE"
                 while IFS= read -r stk; do
                     [[ -n "$stk" ]] || continue
+                    echo ""
                     printf "%s%s%s\n" "${mgn}" "$stk" "${rst}"
-                    printf "%s" "${_tasks_by_stack[$stk]}"
+                    printf "%s" "${_tasks_by_stack[$stk]}" | _format_tabular_data "$task_header"
                 done < <(printf '%s\n' "${!_tasks_by_stack[@]}" | sort)
             fi
         fi
