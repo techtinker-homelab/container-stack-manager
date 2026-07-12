@@ -1510,10 +1510,13 @@ stack_list() {
                     $csm_cmd compose ls --all --format json 2>/dev/null |
                     jq -r '.[]?.Name // empty' 2>/dev/null
                 } || {
-                    $csm_cmd compose ls --format 'table {{.Name}}' 2>/dev/null | tail -n +2
+                    # docker compose ls --format only accepts the literal
+                    # "table"/"json" values (no Go-template support like
+                    # `docker ps`), so pull the NAME column positionally.
+                    $csm_cmd compose ls --all --format table 2>/dev/null | tail -n +2 | awk '{print $1}'
                 }
             } | tr '\n' ' '
-        )"
+        )" || true
 
         for proj in $all_projects; do
             if [[ " ${valid_stacks[*]} " != *" $proj "* ]]; then
