@@ -1029,6 +1029,7 @@ stack_ops() {
         restart)
             case "$scope" in
                 swarm)
+                    _load_stack_env "$stack_dir/.env"
                     if docker stack deploy -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' restarted."
                     else
@@ -1047,6 +1048,7 @@ stack_ops() {
         bounce)
             case "$scope" in
                 swarm)
+                    _load_stack_env "$stack_dir/.env"
                     if docker stack deploy -c "$file" "$stack_name" --prune; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' bounced (redeployed)."
                     else
@@ -1066,6 +1068,7 @@ stack_ops() {
         update)
             case "$scope" in
                 swarm)
+                    _load_stack_env "$stack_dir/.env"
                     if docker stack deploy -c "$file" --resolve-image=always "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' updated."
                     else
