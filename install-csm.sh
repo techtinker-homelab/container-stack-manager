@@ -564,7 +564,8 @@ _vars_setup() {
     csm_gid="${CSM_GID:-2000}"
     csm_uid="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
     csm_dir="${CSM_DIR:-/srv/stacks}"
-    csm_version="${CSM_VERSION:-${csm_version:-undefined}}"
+    csm_installed_version="${CSM_VERSION:-undefined}"
+    CSM_VERSION="${csm_version:-undefined}"
     csm_runtime="${CSM_RUNTIME:-docker}"
     csm_backups="${CSM_BACKUPS}"
     csm_configs="${CSM_CONFIGS}"
@@ -1566,7 +1567,11 @@ _install_csm() {
     _vars_setup
     _check_user_conf "$csm_user_conf"
 
-    _log INFO "Container Stack Manager v-${mgn}${CSM_VERSION}${rst} - installer starting"
+    if [[ "$csm_version" != "$csm_installed_version" ]]; then
+        _log INFO "Current version, v-$csm_installed_version, will be replaced with v-$csm_version."
+    else
+        _log INFO "Container Stack Manager v-${mgn}${csm_version}${rst} - installer starting."
+    fi
 
     if [[ "$forced_mode" == 1 ]]; then
         _log WARN "FORCE MODE ACTIVE: Existing configs will be overwritten and prompts bypassed."
