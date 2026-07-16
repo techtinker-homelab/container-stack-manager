@@ -897,7 +897,7 @@ stack_purge() {
     backups_deleted=false
 
     if [[ ${#target_stacks[@]} -eq 0 ]]; then
-        _log INFO "No stacks specified. Usage: csm purge <stack> [stack...]"
+        _log INFO "No stacks specified. Usage: csm --purge <stack> [stack...]"
         return 0
     fi
 
@@ -1142,7 +1142,7 @@ secret_dispatch() {
         ls|list|--list)         secret_list   "$@" ;;
         rm|remove|--remove)     secret_remove "$@" ;;
         nw|new|create|--create) secret_create "$@" ;;
-        *) _log EXIT "Unknown secret action: '${mgn}$action${rst}' (options: cr (create/new), ls (list), rm (remove))" ;;
+        *) _log EXIT "Unknown secret action: '${mgn}$action${rst}' (options: create/new, ls (list), rm (remove))" ;;
     esac
 }
 
@@ -1761,7 +1761,7 @@ manage_config() {
             ;;
         *)
             _log FAIL "Unknown config action: ${mgn}$action${rst}"
-            _log INFO "Usage: csm config [show|edit|reload]"
+            _log INFO "Usage: csm --config [show|edit|reload]"
             return 1
             ;;
     esac
@@ -1966,8 +1966,8 @@ csm_update() {
 # Switches this install between the local and system tiers by re-execing
 # install-csm.sh's own --migrate flow (see install-csm.sh's _migrate_csm) —
 # csm.sh never duplicates that logic, it only resolves which installer to run
-# and which direction was requested. Reachable as `csm migrate <target>` or
-# as a short flag (`csm -m -s`, `csm -ms`, `csm -ml`, ...).
+# and which direction was requested. Reachable as `csm mg <target>`,
+# `csm -m <target>`, or `csm --migrate <target>` (target: system/local/s/l).
 csm_migrate() {
     local target="${1:-}" flag=""
     case "$target" in

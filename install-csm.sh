@@ -375,7 +375,7 @@ _write_conf() {
         # root:root 644 so no stacks-group member can tamper with the values
         # csm.sh reads as root. csm.sh no longer *sources* this file (it parses
         # it via _load_conf), so this is belt-and-suspenders rather than the
-        # primary control. NOTE: this makes 'csm config edit' require sudo for a
+        # primary control. NOTE: this makes 'csm --config edit' require sudo for a
         # root-owned system config; that is intentional.
         chown root:root "$file_path"
         chmod 644 "$file_path"
@@ -1629,7 +1629,7 @@ _migrate_csm() {
             _log INFO "Would stop stack: ${_stack}"
         else
             _log STEP "Stopping stack: ${_stack}"
-            "${old_csm_configs}/${CSM_CORE_FILE}" down "${_stack}" || _log WARN "Failed to stop stack '${_stack}'; continuing."
+            "${old_csm_configs}/${CSM_CORE_FILE}" --down "${_stack}" || _log WARN "Failed to stop stack '${_stack}'; continuing."
         fi
     done
 
@@ -1681,6 +1681,12 @@ _migrate_csm() {
 
     dirs_list=("${CSM_DIR}" "${CSM_BACKUPS}" "${CSM_CONFIGS}" "${CSM_SECRETS}" "${CSM_TEMPLATES}")
 
+    _create_group
+    _setup_folders
+    _verify_ownership
+    _write_conf "$csm_user_conf"
+    _setup_symlinks
+
     # A plain mv preserves whatever ownership each file already had — which
     # matters for stack directories: container bind-mounts (Traefik's
     # acme.json at mode 600, data owned by an arbitrary container-internal
@@ -1689,7 +1695,12 @@ _migrate_csm() {
     # CSM's files (user.conf, csm.sh, templates, the secret vault, backup
     # archives), never container-managed data — get re-owned for the new
     # tier, mirroring what a fresh install's _install_dir/_install_file would
-    # have set them to.
+    # have set them to. This runs LAST, after _write_conf/_setup_symlinks:
+    # when migrating away from system mode this whole function still runs as
+    # root (required for the system side of the move), so anything those two
+    # steps freshly create/rewrite — user.conf via _write_conf's mktemp+mv,
+    # the new bin_link — would otherwise end up root-owned again even though
+    # it was just correctly chowned above.
     if [[ "$dry_run" != 1 ]]; then
         local _mgmt_dir _mgmt_uid _mgmt_gid
         if [[ "$_target" == 1 ]]; then
@@ -1702,13 +1713,12 @@ _migrate_csm() {
             _log STEP "Normalizing ownership of ${_mgmt_dir} to ${_mgmt_uid}:${_mgmt_gid}"
             $_priv chown -R "${_mgmt_uid}:${_mgmt_gid}" "$_mgmt_dir"
         done
+        # bin_link lives outside CSM_DIR for a local target (${user_home}/.local/bin),
+        # so the loop above never reaches it — chown it back explicitly.
+        if [[ "$_target" == 0 && -L "$bin_link" ]]; then
+            $_priv chown -h "${_mgmt_uid}:${_mgmt_gid}" "$bin_link"
+        fi
     fi
-
-    _create_group
-    _setup_folders
-    _verify_ownership
-    _write_conf "$csm_user_conf"
-    _setup_symlinks
 
     if [[ "$dry_run" == 1 ]]; then
         _log INFO "DRY-RUN: no changes made."
@@ -1847,8 +1857,8 @@ _install_csm() {
         _log INFO "  0. Ensure ~/.local/bin is in your PATH:"
         _log INFO "       echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc  # or ~/.zshrc"
     fi
-    _log INFO "  1. Edit user.conf      : csm cfg edit"
-    _log INFO "  2. View your stacks    : csm list"
+    _log INFO "  1. Edit user.conf      : csm --config edit"
+    _log INFO "  2. View your stacks    : csm --list"
     _log INFO "  3. Show commands list  : csm --help"
     # Logout reminder only applies to system installs (group membership)
     if [[ "${system_mode:-0}" == 1 ]]; then
