@@ -1553,6 +1553,20 @@ _migrate_csm() {
         _log EXIT "Existing CSM_DIR not found: ${old_csm_dir}. Nothing to migrate."
     fi
 
+    # CSM_DIR (or a path component of it, e.g. /srv itself mounted elsewhere
+    # and symlinked in) may not be the real directory. `find`'s default
+    # behavior never descends into a symlink given as its starting argument
+    # (confirmed: it silently visits nothing), and `mv` on a symlink relocates
+    # the link itself, not its target — leaving the real data orphaned at its
+    # original location with nothing pointing at it. Always operate on the
+    # canonical, fully-resolved path instead.
+    local _resolved_csm_dir
+    _resolved_csm_dir="$(readlink -f "$old_csm_dir" 2>/dev/null)"
+    if [[ -n "$_resolved_csm_dir" && "$_resolved_csm_dir" != "$old_csm_dir" ]]; then
+        _log WARN "CSM_DIR (${old_csm_dir}) resolves through a symlink to ${_resolved_csm_dir} — migrating the real directory found there, not the link."
+        old_csm_dir="$_resolved_csm_dir"
+    fi
+
     # Either side of the switch may involve root-owned paths under /srv, so
     # require privileges whenever system mode is involved on either end.
     if [[ "$old_system_mode" == 1 || "$_target" == 1 ]] \
@@ -1563,12 +1577,15 @@ _migrate_csm() {
     local new_csm_dir
     if [[ "$_target" == 1 ]]; then new_csm_dir="/srv/stacks"; else new_csm_dir="${user_home}/stacks"; fi
 
-    # A symlink at new_csm_dir is expected and harmless here: migrating a
-    # system install to local always targets ${user_home}/stacks, which is
-    # exactly where that system install's csm_link shortcut lives today —
-    # _remove_mode_symlinks clears it below before the mv. Only a real
-    # pre-existing file/directory is an actual conflict.
-    if [[ -e "$new_csm_dir" && ! -L "$new_csm_dir" ]]; then
+    # A symlink at new_csm_dir is expected and harmless ONLY in the system ->
+    # local direction, where new_csm_dir is exactly the old system install's
+    # csm_link shortcut (${user_home}/stacks) — _remove_mode_symlinks clears
+    # it below before the mv. csm_link is never /srv-rooted, so in the local
+    # -> system direction (or any other case) an existing symlink there is
+    # unrelated CSM machinery, not something safe to silently displace.
+    local _tolerate_existing_symlink=0
+    [[ "$_target" == 0 && "$old_system_mode" == 1 ]] && _tolerate_existing_symlink=1
+    if [[ -e "$new_csm_dir" ]] && { [[ "$_tolerate_existing_symlink" == 0 ]] || [[ ! -L "$new_csm_dir" ]]; }; then
         _log EXIT "Migration target already exists: ${new_csm_dir}. Remove it or resolve the conflict, then rerun."
     fi
 
@@ -1633,7 +1650,12 @@ _migrate_csm() {
         _log INFO "Stack directories and their contents (container bind-mounts, secrets like acme.json, container-internal UIDs) are left untouched — the move preserves them exactly"
     else
         $_priv mkdir -p "$(dirname "$new_csm_dir")"
-        $_priv mv "$old_csm_dir" "$new_csm_dir" || _log EXIT "Failed to move ${old_csm_dir} to ${new_csm_dir}"
+        # -T: always treat new_csm_dir as the destination path itself, never
+        # as an existing directory to move old_csm_dir *into* — otherwise a
+        # leftover symlink or directory we didn't anticipate at new_csm_dir
+        # would silently nest the real data one level deeper instead of
+        # failing loudly.
+        $_priv mv -T "$old_csm_dir" "$new_csm_dir" || _log EXIT "Failed to move ${old_csm_dir} to ${new_csm_dir}"
         _log PASS "Moved ${old_csm_dir} -> ${new_csm_dir}"
     fi
 
