@@ -1116,9 +1116,9 @@ secret_dispatch() {
     shift || true
 
     case "$action" in
-        ls|list)        secret_list   "$@" ;;
-        rm|remove)      secret_remove "$@" ;;
-        nw|new|create)  secret_create "$@" ;;
+        ls|list|--list)         secret_list   "$@" ;;
+        rm|remove|--remove)     secret_remove "$@" ;;
+        nw|new|create|--create) secret_create "$@" ;;
         *) _log EXIT "Unknown secret action: '${mgn}$action${rst}' (options: cr (create/new), ls (list), rm (remove))" ;;
     esac
 }
@@ -1301,7 +1301,11 @@ stack_info() {
 
     # Continue with action-specific logic
     case "$action" in
-        verify)
+        inspect)
+            # Print the resolved compose config, then validate it (this used
+            # to be the separate "verify" action — merged since they're both
+            # "tell me about this stack's config", just to different depths).
+            "$csm_cmd" compose -f "$file" config
             case "$scope" in
                 local) _compose_config "$file" ;;
                 swarm)
@@ -1313,8 +1317,6 @@ stack_info() {
                     ;;
             esac
             ;;
-        inspect)
-            "$csm_cmd" compose -f "$file" config ;;
         logs)
             case "$scope" in
                 local) "$csm_cmd" compose -f "$file" logs -f --tail="$lines" ;;
@@ -1692,14 +1694,14 @@ net_info() {
     _log STEP "net_info: action=$action"
 
     case "$action" in
-        h|host)
+        h|host|--host)
             printf "Host IP : %s\n" \
                 "$(curl -fsSL ifconfig.me 2>/dev/null || echo 'unavailable')"
             ;;
-        i|inspect)
+        i|inspect|--inspect)
             "$csm_cmd" network inspect "$target"
             ;;
-        l|ls|list|"")
+        l|ls|list|--list|"")
             "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
                 | sort \
                 | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
@@ -1721,7 +1723,7 @@ manage_config() {
     shift || true
     _log STEP "manage_config: action=$action"
     case "$action" in
-        show)
+        show|--show)
             _log INFO "Active configuration:"
             printf "  %-28s = %s\n" \
                 "csm_cmd:"      "${csm_cmd:-<not detected>}" \
@@ -1734,12 +1736,12 @@ manage_config() {
                 "csm_templates:" "$csm_templates"  \
                 "csm_secrets:"   "$csm_secrets"  \
             ;;
-        edit)
+        edit|--edit)
             local ucfg="${csm_configs}/user.conf"
             if [[ ! -f "$ucfg" ]]; then mkdir -p "$csm_configs"; touch "$ucfg"; fi
             "${EDITOR:-vi}" "$ucfg"
             ;;
-        reload)
+        reload|--reload)
             _setup_variables
             _log PASS "Configuration reloaded."
             ;;
@@ -1936,15 +1938,55 @@ csm_update() {
     fi
 
     _log INFO "Running upgrade from ${ylw}${repo_path}${rst} ..."
-    # Infer system install from csm_dir path for installs predating CSM_SYSTEM_INSTALL
-    local _is_system="${CSM_SYSTEM_INSTALL:-0}"
-    if [[ "$_is_system" != 1 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
-        _is_system=1
-    fi
-    if [[ "$_is_system" == 1 ]]; then
+    if _is_system_install; then
         exec sudo bash "$installer" --update --system
     else
         exec bash "$installer" --update
+    fi
+}
+
+# =============================================================================
+# MIGRATE (switch between local and system install)
+# =============================================================================
+
+# Switches this install between the local and system tiers by re-execing
+# install-csm.sh's own --migrate flow (see install-csm.sh's _migrate_csm) —
+# csm.sh never duplicates that logic, it only resolves which installer to run
+# and which direction was requested. Reachable as `csm migrate <target>` or
+# as a short flag (`csm -m -s`, `csm -ms`, `csm -ml`, ...).
+csm_migrate() {
+    local target="${1:-}" flag=""
+    case "$target" in
+        s|sys|system|-s|--system) flag="-s" ;;
+        l|loc|local|-l|--local)   flag="-l" ;;
+        *) _log EXIT "migrate requires a target: system (-s) or local (-l)" ;;
+    esac
+
+    local repo_path="${CSM_REPO_PATH:-}"
+    if [[ -z "$repo_path" ]]; then
+        _log EXIT "CSM_REPO_PATH is not set in ${ylw}user.conf${rst}. Re-run ${ylw}install-csm.sh${rst} to set it, then retry."
+    fi
+
+    if [[ -d "${repo_path}/.git" ]]; then
+        _log INFO "Refreshing ${ylw}${repo_path}${rst} via git pull..."
+        git -C "$repo_path" pull --ff-only \
+            || _log WARN "git pull in ${ylw}${repo_path}${rst} failed; continuing with what's currently on disk."
+    else
+        _log STEP "csm_migrate: no git checkout at ${repo_path}; refreshing install-csm.sh/VERSION over HTTPS"
+        _refresh_core_source "$repo_path"
+    fi
+
+    local installer="${repo_path}/install-csm.sh"
+    if [[ ! -f "$installer" ]]; then
+        _log EXIT "Installer not found at ${ylw}${installer}${rst}. Verify CSM_REPO_PATH in ${ylw}user.conf${rst}."
+    fi
+
+    # Either direction may touch a root-owned /srv/stacks, so run under sudo
+    # whenever system is involved on either end — same reasoning as csm_update.
+    if _is_system_install || [[ "$flag" == "-s" ]]; then
+        exec sudo bash "$installer" --migrate "$flag"
+    else
+        exec bash "$installer" --migrate "$flag"
     fi
 }
 
@@ -1960,58 +2002,71 @@ ${bld}Container Stack Manager (CSM) v-${mgn}${csm_version}${rst}
 ${bld}Usage:${rst} csm <command> [<stack-name>] [options]
 
 ${bld}Stack Lifecycle:${rst}
-    c  | create   <stack>        Create a new stack directory + compose scaffold
-    n  | new      <stack>        Alias for create
-    e  | edit     <stack>        Open compose.yml in \$EDITOR
-    r  | rename   <old> <new>    Rename a stack directory
-    rc | recreate <stack>        Delete and recreate stack from scratch (prompts)
-    bu | backup   <stack>        Archive stack to .backups/ as tar.gz
-    dt | delete   <stack>        Backup, remove containers, delete stack + data
-    xx | purge    [stacks...]    Purge stacks + data (optionally nuke backups)
+    c  | create      | -c  <stack>        Create a new stack directory + compose scaffold
+    n  | new         | -n  <stack>        Alias for create
+    e  | edit        | -e  <stack>        Open compose.yml in \$EDITOR
+    r  | rename      | -r  <old> <new>    Rename a stack directory
+    rc | recreate | --recreate  <stack>   Delete and recreate stack from scratch (prompts)
+    bu | backup   | --backup    <stack>   Archive stack to .backups/ as tar.gz
+    dt | delete   | --delete    <stack>   Backup, remove containers, delete stack + data
+    xx | purge    | --purge   [stacks...] Purge stacks + data (optionally nuke backups)
 
 ${bld}Stack Operations:${rst}
-    u  | up       <stack>        Deploy stack (up -d --remove-orphans)
-    d  | down     <stack>        Stop and remove containers (down)
-    b  | bounce   <stack>        Bring stack down then back up
-    st | start    <stack>        Start stopped containers
-    sp | stop     <stack>        Stop containers without removing
-    rs | restart  <stack>        Restart containers
-    ud | update   <stack>        Pull latest images then redeploy
+    u  | up          | -u  <stack>        Deploy stack (up -d --remove-orphans)
+    d  | down        | -d  <stack>        Stop and remove containers (down)
+    b  | bounce      | -b  <stack>        Bring stack down then back up
+    st | start    | --start     <stack>   Start stopped containers
+    sp | stop     | --stop      <stack>   Stop containers without removing
+    rs | restart  | --restart   <stack>   Restart containers
+    ud | update   | --update    <stack>   Pull latest images then redeploy
 
 ${bld}Information:${rst}
-    g  | logs     <stack> [n]   Follow logs (default: last 50 lines)
-    i  | inspect  <stack>       Inspect stack configuration
-    l  | ls | list [flags]      List all stacks (default: no ports, use -p/--ports to show)
-    s  | status   <stack>       Show container/service status for a stack
-    ps            [stack] [-a]  List running containers; -a/a/--all shows all
-    net           [action]      Network info: host | inspect [name] | list
-    t  | template [action]      Template management (not yet implemented)
-    v  | verify   <stack>       Validate compose.yml syntax
+    g  | logs        | -g  <stack> [n]   Follow logs (default: last 50 lines)
+    i  | inspect     | -i  <stack>       Inspect + validate stack config (alias: v|verify|validate)
+    l  | ls | list   | -l  [flags]       List all stacks (default: no ports, use -p/--ports to show)
+    s  | status      | -s  <stack>       Show container/service status for a stack
+    ps               [stack] [-a]        List running containers; -a/a/--all shows all
+    net   | --net    [action]            Network info: host | inspect [name] | list
+    t  | template    | -t  [action]      Template management (not yet implemented)
 
 ${bld}Configuration:${rst}
-    cfg | config (show|edit|reload)  Display, edit, or reload CSM configs
+    cfg | config | --config (show|edit|reload)  Display, edit, or reload CSM configs
 
 ${bld}Secrets:${rst}
-    secret <name>               Create a Docker secret (swarm required)
-    secret create | new <name>  Explicitly create a Docker secret
-    secret ls                   List all Docker secrets
-    secret rm <name>            Remove a Docker secret and its backup file
+    secret | --secret <name>              Create a Docker secret (swarm required)
+    secret create|new | --create <name>   Explicitly create a Docker secret
+    secret ls | --list                    List all Docker secrets
+    secret rm | --remove <name>           Remove a Docker secret and its backup file
 
 ${bld}Maintenance:${rst}
-    fp | fix-perms [stack]      Fix permissions on CSM dir or one stack
+    fp | fix-perms | --fix-perms [stack]  Fix permissions on CSM dir or one stack
                                 Skips: appdata/ (container-owned), certs/ and
                                 .secrets/ (set to 700/600). Run with sudo to
                                 also fix ownership (uid:gid).
+    m  | migrate  | -m | --migrate <system|local>
+                                Move this install between local (\$HOME/stacks)
+                                and system (/srv/stacks) tiers, via
+                                install-csm.sh --migrate (stops affected
+                                stacks first; sudo required for system side).
 
 ${bld}Options:${rst}
     -a | --aliases              Print shell aliases to eval in your shell rc
     -h | --help                 Show this help
     -v | --version               Show version
     -v u | --version update      Re-run the installer to upgrade csm (sudo for system installs)
+    --dry-run                    Show what would be done, for any command, without doing it
+    --force                      Skip confirmation prompts, for any command
+    --debug                      Show verbose step-by-step logging, for any command
 
 ${bld}ls flags:${rst}
     -p | --ports                Show port mappings (requires port lookups)
     --no-unmanaged              Skip unmanaged compose project detection
+
+${bld}Notes:${rst}
+    Single-letter short flags (-c -n -e -r -b -u -d -l -i -s -g -t -m) are
+    exactly equivalent to their bare-word verb and never combine with each
+    other (each command does one thing at a time). -v/-h/-a are unrelated
+    pre-existing flags and keep their current meaning.
 
 ${bld}Container Stack Manager (csm.sh) version:${rst} ${mgn}${csm_version}${rst}
 EOF
@@ -2022,11 +2077,62 @@ EOF
 # =============================================================================
 
 main() {
-    local cmd="${1:-}"
     _color_setup
     _detect_os
     _setup_variables
+
+    # Long-form global modifiers can appear anywhere in the argument list and
+    # combine freely with any verb (csm --dry-run up mystack, csm up mystack
+    # --force, ...). Strip them out here so verb/flag recognition below only
+    # ever sees the actual command and its own arguments. No short letter is
+    # assigned to these (-d/-f would collide with down/fix-perms's siblings).
+    local -a _args=()
+    local _arg
+    for _arg in "$@"; do
+        case "$_arg" in
+            --dry-run) dry_run=1 ;;
+            --force)   forced_mode=1 ;;
+            --debug)   csm_debug=1 ;;
+            *)         _args+=("$_arg") ;;
+        esac
+    done
+    set -- "${_args[@]}"
+
+    local cmd="${1:-}"
     if [[ -z "$cmd" ]]; then show_help; exit 0; fi
+
+    # Recognize single-dash short flags for the verbs that already have a
+    # single-letter bare form (c n e r b u d l i s g t), plus m for migrate,
+    # via real getopts — then normalize to the canonical bare word so every
+    # case statement below is untouched and dispatches exactly as before.
+    # -v/-h/-a are deliberately excluded: they're pre-existing flags, not
+    # verb letters, and keep their current meaning unchanged.
+    if [[ "$cmd" =~ ^-[cnerbudlisgtm]+$ ]]; then
+        local _opt _resolved=""
+        local OPTIND=1
+        while getopts "cnerbudlisgtm" _opt "$cmd"; do
+            if [[ -n "$_resolved" ]]; then
+                _log EXIT "Cannot combine multiple actions in one option: '${mgn}${cmd}${rst}'"
+            fi
+            case "$_opt" in
+                c) _resolved="create"  ;;
+                n) _resolved="new"     ;;
+                e) _resolved="edit"    ;;
+                r) _resolved="rename"  ;;
+                b) _resolved="bounce"  ;;
+                u) _resolved="up"      ;;
+                d) _resolved="down"    ;;
+                l) _resolved="list"    ;;
+                i) _resolved="inspect" ;;
+                s) _resolved="status"  ;;
+                g) _resolved="logs"    ;;
+                m) _resolved="migrate" ;;
+            esac
+        done
+        cmd="$_resolved"
+        set -- "$cmd" "${@:2}"
+    fi
+
     case "$cmd" in
         -a | --aliases)     _print_aliases; exit 0 ;;
         -h | *help | "")    show_help; exit 0 ;;
@@ -2037,39 +2143,42 @@ main() {
             esac
             exit 0
             ;;
+        m | migrate | --migrate)
+            csm_migrate "${2:-}"
+            exit 0
+            ;;
     esac
 
     _check_prereqs
     shift || true
 
     case "$cmd" in
-        c|create|n|new)     stack_create            "$@" ;;
-        e|edit)             stack_edit              "$@" ;;
-        r|rename)           stack_rename            "$@" ;;
-        bu|backup)          stack_backup            "$@" ;;
-        dt|rm|delete)       stack_delete            "$@" ;;
-        ls|l|list)          stack_list              "$@" ;;
-        rc|recreate)        stack_recreate          "$@" ;;
-        xx|purge)           stack_purge             "$@" ;;
+        c|create|n|new)             stack_create            "$@" ;;
+        e|edit)                     stack_edit              "$@" ;;
+        r|rename)                   stack_rename            "$@" ;;
+        bu|backup|--backup)         stack_backup            "$@" ;;
+        dt|rm|delete|--delete)      stack_delete            "$@" ;;
+        ls|l|list|--list)           stack_list              "$@" ;;
+        rc|recreate|--recreate)     stack_recreate          "$@" ;;
+        xx|purge|--purge)           stack_purge             "$@" ;;
 
-        b|bounce)           stack_ops "bounce"      "$@" ;;
-        u|up)               stack_ops "up"          "$@" ;;
-        d|dn|down)          stack_ops "down"        "$@" ;;
-        rs|restart)         stack_ops "restart"     "$@" ;;
-        sp|stop)            stack_ops "stop"        "$@" ;;
-        st|start)           stack_ops "start"       "$@" ;;
-        ud|update)          stack_ops "update"      "$@" ;;
+        b|bounce)                   stack_ops "bounce"      "$@" ;;
+        u|up)                       stack_ops "up"          "$@" ;;
+        d|dn|down)                  stack_ops "down"        "$@" ;;
+        rs|restart|--restart)       stack_ops "restart"     "$@" ;;
+        sp|stop|--stop)             stack_ops "stop"        "$@" ;;
+        st|start|--start)           stack_ops "start"       "$@" ;;
+        ud|update|--update)         stack_ops "update"      "$@" ;;
 
-        i|inspect)          stack_info "inspect"    "$@" ;;
-        s|ps|status)        stack_info "status"     "$@" ;;
-        v|verify|validate)  stack_info "verify"     "$@" ;;
-        g|logs)             stack_info "logs"       "$@" ;;
+        i|inspect|v|verify|validate) stack_info "inspect"   "$@" ;;
+        s|ps|status)                stack_info "status"     "$@" ;;
+        g|logs)                     stack_info "logs"       "$@" ;;
 
-        net)                net_info                "$@" ;;
-        cfg|config)         manage_config           "$@" ;;
-        t|template)         manage_template         "$@" ;;
-        secret)             secret_dispatch         "$@" ;;
-        fp|fix-perms)       stack_fix_perms         "$@" ;;
+        net|--net)                  net_info                "$@" ;;
+        cfg|config|--config)        manage_config           "$@" ;;
+        t|template)                 manage_template         "$@" ;;
+        secret|--secret)             secret_dispatch         "$@" ;;
+        fp|fix-perms|--fix-perms)   stack_fix_perms         "$@" ;;
         *) _log FAIL "Unknown command: '${mgn}$cmd${rst}'"; show_help; exit 1 ;;
     esac
 }
