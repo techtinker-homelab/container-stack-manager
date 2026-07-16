@@ -474,6 +474,22 @@ _setup_variables() {
     csm_version="${CSM_VERSION:-unknown}"
 }
 
+# find(1) prune clause shared by every recursive permission fix below:
+# appdata/ and certs/ are container-managed (chmod/chown here breaks running
+# services — see README's "Directory & Permission Model"); .secrets/ is
+# CSM-managed but uses its own, stricter 700/600 scheme applied separately.
+readonly -a _csm_perm_prune=(-type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune -o)
+
+# True for a system install (/srv/stacks-style, shared via setgid), matching
+# csm_update's existing inference for installs predating CSM_SYSTEM_INSTALL.
+_is_system_install() {
+    local _is_system="${CSM_SYSTEM_INSTALL:-0}"
+    if [[ "$_is_system" != 1 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
+        _is_system=1
+    fi
+    [[ "$_is_system" == 1 ]]
+}
+
 _ensure_perms() {
     local target="${1:-}"
     _log STEP "_ensure_perms: ensuring correct permissions on $target"
@@ -483,20 +499,25 @@ _ensure_perms() {
         return 1
     fi
 
+    # Local installs are deliberately plain (no setgid — single user, nothing
+    # to share via group); only system installs need the setgid 2770 scheme.
+    local expected_mode="770"
+    _is_system_install && expected_mode="2770"
+
     local mode
     mode="$(_get_mode "$target")"
     if [[ -z "$mode" ]]; then
         _log WARN "Unable to get permissions for ${ylw}$target${rst}"
-        _log WARN "Fix manually: ${ylw}chmod -R 2770 \"$target\" && find \"$target\" -type f -exec chmod 660 {} +${rst}"
+        _log WARN "Fix manually: ${ylw}chmod -R ${expected_mode} \"$target\" && find \"$target\" -type f -exec chmod 660 {} +${rst}"
         return 1
     fi
 
-    if [[ "$mode" == "2770" ]]; then
+    if [[ "$mode" == "$expected_mode" ]]; then
         _log STEP "_ensure_perms: permissions already correct"
         return 0
     fi
 
-    _log WARN "Directory ${ylw}$target${rst} has mode ${ylw}$mode${rst} (expected 2770 with setgid)."
+    _log WARN "Directory ${ylw}$target${rst} has mode ${ylw}$mode${rst} (expected ${expected_mode})."
 
     local should_fix=false
     if [[ "$forced_mode" == 1 ]]; then
@@ -519,10 +540,14 @@ _ensure_perms() {
             return 0
         fi
 
-        # Apply permissions, excluding .secrets (which uses 700, not 2770)
-        find "$target" -type f -exec chmod 660 {} + 2>/dev/null || true
-        find "$target" -type d ! -name '.secrets' -exec chmod 2770 {} + 2>/dev/null || true
-        find "$target" -type d ! -name '.secrets' -exec chmod g+s {} + 2>/dev/null || true
+        _log INFO "Skipping: ${ylw}appdata/${rst} (container-owned), ${ylw}certs/${rst} and ${ylw}.secrets/${rst} (managed separately)"
+
+        # Apply permissions, pruning appdata/certs/.secrets so container-managed
+        # (or separately-managed) data is never touched.
+        find "$target" "${_csm_perm_prune[@]}" -type f -exec chmod 660 {} + 2>/dev/null || true
+        find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod "$expected_mode" {} + 2>/dev/null || true
+        [[ "$expected_mode" == "2770" ]] \
+            && { find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod g+s {} + 2>/dev/null || true; }
         [[ -d "${target}/.secrets" ]] && chmod 700 "${target}/.secrets" 2>/dev/null || true
 
         _log PASS "Permissions corrected on ${ylw}$target${rst}"
@@ -553,19 +578,13 @@ stack_fix_perms() {
     fi
 
     # Standard directories: 2770 + setgid. Prune appdata/certs/.secrets to skip descent.
-    find "$target" \
-        -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
-        -o -type d -exec chmod 2770 {} +
+    find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod 2770 {} +
 
     # Config/data files: 660. Same prune exclusions.
-    find "$target" \
-        -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
-        -o -type f ! -name '*.sh' -exec chmod 660 {} +
+    find "$target" "${_csm_perm_prune[@]}" -type f ! -name '*.sh' -exec chmod 660 {} +
 
     # Shell scripts: 770 (group-executable).
-    find "$target" \
-        -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
-        -o -type f -name '*.sh' -exec chmod 770 {} +
+    find "$target" "${_csm_perm_prune[@]}" -type f -name '*.sh' -exec chmod 770 {} +
 
     # .secrets: directory 700, files 600.
     if [[ -d "${target}/.secrets" ]]; then
@@ -585,9 +604,7 @@ stack_fix_perms() {
         # -h: operate on symlinks themselves, never dereference them. Without it,
         # a symlink planted in the tree (e.g. -> /etc/shadow) would have its
         # TARGET chowned to the csm user when this runs as root.
-        find "$target" \
-            -type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune \
-            -o -exec chown -h "${csm_uid}:${csm_gid}" {} + 2>/dev/null \
+        find "$target" "${_csm_perm_prune[@]}" -exec chown -h "${csm_uid}:${csm_gid}" {} + 2>/dev/null \
             || _log WARN "chown failed on ${ylw}$target${rst}"
     else
         _log WARN "Not running as root — skipping chown. Re-run with sudo to fix ownership."
