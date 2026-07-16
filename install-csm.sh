@@ -1624,28 +1624,17 @@ _migrate_csm() {
     # Now switch to the target tier for everything from here on.
     system_mode="$_target"
 
+    local _priv=""
+    [[ "$old_system_mode" == 1 || "$_target" == 1 ]] && _priv="$var_sudo"
+
     if [[ "$dry_run" == 1 ]]; then
         _log INFO "Would move ${old_csm_dir} -> ${new_csm_dir}"
-        _log INFO "Would normalize ownership under ${new_csm_dir} for the new tier"
+        _log INFO "Would normalize ownership of CSM's own .backups/.configs/.secrets/.templates directories for the new tier"
+        _log INFO "Stack directories and their contents (container bind-mounts, secrets like acme.json, container-internal UIDs) are left untouched — the move preserves them exactly"
     else
-        local _priv=""
-        [[ "$old_system_mode" == 1 || "$_target" == 1 ]] && _priv="$var_sudo"
         $_priv mkdir -p "$(dirname "$new_csm_dir")"
         $_priv mv "$old_csm_dir" "$new_csm_dir" || _log EXIT "Failed to move ${old_csm_dir} to ${new_csm_dir}"
         _log PASS "Moved ${old_csm_dir} -> ${new_csm_dir}"
-
-        # A plain mv preserves the OLD tier's ownership; normalize it for the
-        # new one (system: csm_uid:csm_gid; local: the invoking user's own
-        # uid/gid) since _install_dir only chmods pre-existing directories.
-        if [[ "$_target" == 1 ]]; then
-            _log STEP "Normalizing ownership under ${new_csm_dir} to ${csm_uid}:${csm_gid}"
-            $var_sudo chown -R "${csm_uid}:${csm_gid}" "$new_csm_dir"
-        else
-            local _local_gid
-            _local_gid="$(id -gn "$target_user" 2>/dev/null || id -gn)"
-            _log STEP "Normalizing ownership under ${new_csm_dir} to ${target_user}:${_local_gid}"
-            $_priv chown -R "${target_user}:${_local_gid}" "$new_csm_dir"
-        fi
     fi
 
     # Re-point globals at the new tier and re-run the standard per-tier setup
@@ -1669,6 +1658,29 @@ _migrate_csm() {
     fi
 
     dirs_list=("${CSM_DIR}" "${CSM_BACKUPS}" "${CSM_CONFIGS}" "${CSM_SECRETS}" "${CSM_TEMPLATES}")
+
+    # A plain mv preserves whatever ownership each file already had — which
+    # matters for stack directories: container bind-mounts (Traefik's
+    # acme.json at mode 600, data owned by an arbitrary container-internal
+    # UID with no host account, etc.) must survive byte-for-byte, so they are
+    # NEVER touched here. Only CSM's own management directories — entirely
+    # CSM's files (user.conf, csm.sh, templates, the secret vault, backup
+    # archives), never container-managed data — get re-owned for the new
+    # tier, mirroring what a fresh install's _install_dir/_install_file would
+    # have set them to.
+    if [[ "$dry_run" != 1 ]]; then
+        local _mgmt_dir _mgmt_uid _mgmt_gid
+        if [[ "$_target" == 1 ]]; then
+            _mgmt_uid="$csm_uid"; _mgmt_gid="$csm_gid"
+        else
+            _mgmt_uid="$target_user"; _mgmt_gid="$(id -gn "$target_user" 2>/dev/null || id -gn)"
+        fi
+        for _mgmt_dir in "$CSM_BACKUPS" "$CSM_CONFIGS" "$CSM_SECRETS" "$CSM_TEMPLATES"; do
+            [[ -d "$_mgmt_dir" ]] || continue
+            _log STEP "Normalizing ownership of ${_mgmt_dir} to ${_mgmt_uid}:${_mgmt_gid}"
+            $_priv chown -R "${_mgmt_uid}:${_mgmt_gid}" "$_mgmt_dir"
+        done
+    fi
 
     _create_group
     _setup_folders
