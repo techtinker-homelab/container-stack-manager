@@ -55,12 +55,10 @@ system_mode=0
 remove_mode=0
 update_mode=0
 migrate_mode=0
-# Set by -s/--system ("1") or -l/--local ("0"); empty means "not forced on the
-# CLI" so config/auto-detect may decide. CLI intent always wins when set.
+# Set by -s/--system ("1") or -l/--local ("0"); empty means config/auto-detect decides.
 system_mode_forced=""
 
-# Resolve target user's home. getent is Linux-only; fall back to ~user
-# expansion, then $HOME, so this does not crash under set -e on macOS/BSD.
+# Resolve target user's home; getent is Linux-only, fall back to ~user then $HOME.
 target_user="${SUDO_USER:-$(id -un)}"
 if command -v getent >/dev/null 2>&1; then
     user_home="$(getent passwd "$target_user" | cut -d: -f6)"
@@ -299,10 +297,7 @@ _parse_value() {
     printf '%s\n' "$val"
 }
 
-# Safe config loader: parses KEY=VALUE from user.conf WITHOUT sourcing it, so a
-# group-writable user.conf can never execute shell code when the installer runs
-# as root (sudo install-csm.sh -u). Only known CSM_* keys on the allowlist are
-# honored and values are never evaluated. Must stay in sync with csm.sh:_load_conf.
+# Parses KEY=VALUE from user.conf without sourcing it; only allowlisted CSM_* keys are honored.
 _load_conf() {
     local conf_file="$1" line key value a ok
     [[ -f "$conf_file" ]] || return 0
@@ -357,9 +352,7 @@ _write_conf() {
     temp_file=$(mktemp)
     local var val
     for var in "${csm_var_order[@]}"; do
-        # Values are written in KEY="value" form and read back by the _load_conf
-        # parser (never sourced), so this escaping just keeps the quoted form
-        # well-formed.
+        # Escape for KEY="value" form, read back by _load_conf (never sourced).
         val="${!var}"
         val="${val//\\/\\\\}"
         val="${val//\"/\\\"}"
@@ -367,36 +360,23 @@ _write_conf() {
         val="${val//\`/\\\`}"
         printf '%s="%s"\n' "$var" "$val" >> "$temp_file"
     done
-    # mv replaces the target inode (or a planted symlink) instead of writing
-    # through it like cp would.
+    # mv replaces the target inode (or a planted symlink) instead of writing through it.
     mv -f "$temp_file" "$file_path"
     if [[ "${system_mode:-0}" == 1 && "$file_path" != "${user_home}/"* ]]; then
-        # Root-owned system install (e.g. /srv/stacks): lock user.conf to
-        # root:root 644 so no stacks-group member can tamper with the values
-        # csm.sh reads as root. csm.sh no longer *sources* this file (it parses
-        # it via _load_conf), so this is belt-and-suspenders rather than the
-        # primary control. NOTE: this makes 'csm --config edit' require sudo for a
-        # root-owned system config; that is intentional.
+        # Root-owned system install: lock user.conf to root:root 644 ('csm --config edit' then needs sudo).
         chown root:root "$file_path"
         chmod 644 "$file_path"
     elif [[ "${system_mode:-0}" == 1 ]]; then
-        # System mode but the config lives under the user's own home directory:
-        # it's the user's file, keep it user-owned and group-editable.
+        # System mode, config under the user's home: keep it user-owned.
         chown "${csm_uid}:${csm_gid}" "$file_path"
         chmod "$mode_conf" "$file_path"
     else
-        # User install: leave ownership as the invoking user.
         chmod "$mode_conf" "$file_path"
     fi
     _log STEP "_write_conf: wrote ${#csm_var_order[@]} values to ${file_path}"
 }
 
-# Compares the keys actually present in an on-disk user.conf against the
-# current canonical list (csm_var_order) and offers to rewrite the file when
-# they've drifted (deprecated keys left over from an older version, or new
-# keys introduced since). Must run after _vars_setup, so every csm_var_order
-# variable already holds its current value (loaded from the file or default)
-# and _write_conf can safely regenerate the file from memory.
+# Compares on-disk user.conf keys against csm_var_order and offers to rewrite on drift. Run after _vars_setup.
 _check_user_conf() {
     local conf_file="$1"
     [[ -f "$conf_file" ]] || return 0
@@ -458,11 +438,7 @@ _check_user_conf() {
 # =============================================================================
 # NOTE: override via env vars before calling the script
 
-# Recompute CSM_BACKUPS/CONFIGS/SECRETS/TEMPLATES from the current CSM_DIR.
-# Only values that are empty or still match the derivation from
-# <previous_base_dir> are recomputed; explicit custom paths are preserved.
-# Call again any time CSM_DIR changes after the initial _vars_setup (a manual
-# edit, or a tier migration) to keep the derived paths in sync.
+# Recomputes CSM_BACKUPS/CONFIGS/SECRETS/TEMPLATES from CSM_DIR; preserves explicit custom paths.
 #   Usage: _derive_csm_paths <previous_base_dir>
 _derive_csm_paths() {
     local _prev_dir="${1:-}"
@@ -478,7 +454,6 @@ _derive_csm_paths() {
 }
 
 _vars_setup() {
-    # Set default values
     var_defaults
     _detect_runtime
 
@@ -522,8 +497,7 @@ _vars_setup() {
         CSM_CORE_GITHUB_OWNER
     )
 
-    # Snapshot the pre-source default derivation so we can tell "stale default"
-    # apart from "explicit custom path" after user.conf is sourced.
+    # Snapshot pre-source CSM_DIR to distinguish a stale default from an explicit custom path later.
     local _pre_source_dir="${CSM_DIR}"
 
     # Source ${CSM_CONF_FILE} to override defaults if it exists
@@ -535,8 +509,7 @@ _vars_setup() {
         _log STEP "No ${CSM_CONF_FILE} found, using defaults"
     fi
 
-    # Let user.conf set system_mode, unless the CLI explicitly forced a
-    # tier via -s/--system or -l/--local — CLI intent always wins.
+    # CLI-forced tier (-s/-l) always wins over user.conf.
     if [[ -z "$system_mode_forced" ]] && [[ "${CSM_SYSTEM_INSTALL:-0}" == 1 ]]; then
         system_mode=1
     fi
@@ -570,8 +543,7 @@ _vars_setup() {
         CSM_DIR="$_default_dir"
     fi
 
-    # Recompute derived paths from the FINAL CSM_DIR so a hand-edited or
-    # validation-reset CSM_DIR cannot leave them pointing at a stale location.
+    # Recompute derived paths from the final CSM_DIR.
     _derive_csm_paths "$_pre_source_dir"
 
     # Map CSM_* to internal csm_* variables (with variable expansion)
@@ -588,9 +560,7 @@ _vars_setup() {
     csm_net_external="${CSM_NET_EXTERNAL:-external_edge}"
     csm_net_internal="${CSM_NET_INTERNAL:-internal_only}"
 
-    # Auto-detect system install when csm_dir is a system path but CSM_SYSTEM_INSTALL
-    # wasn't written by an older installer that predates that variable. Skipped
-    # entirely when the CLI explicitly forced a tier (-s/--system or -l/--local).
+    # Auto-detect system install from a system-looking path (skipped if the CLI forced a tier).
     if [[ -z "$system_mode_forced" ]] && [[ "$system_mode" == 0 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
         _log STEP "Auto-detected system install from csm_dir=${csm_dir}"
         system_mode=1
@@ -684,15 +654,11 @@ _user_input() {
         local var cur new updated=0
         _log STEP "Prompting for ${#csm_var_prompt[@]} variables..."
         for var in "${csm_var_prompt[@]}"; do
-            # Get current value from the CSM_* variable
             cur="${!var}"
             read -r -p "    Current value for ${cyn}${var}${rst} [${ylw}${cur}${rst}]: " new
             if [[ -n "$new" ]]; then
                 new="$(_sanitize_input "$new")"
-                # CSM_DIR is not just a path — system_mode, bin_link, csm_group,
-                # and sudo usage are all fixed earlier in _vars_setup and won't
-                # re-derive from a hand-typed path that crosses tiers. Reject
-                # and point at --migrate instead of silently half-applying it.
+                # Reject a hand-typed CSM_DIR that crosses tiers; point at --migrate instead.
                 if [[ "$var" == "CSM_DIR" ]]; then
                     local _new_is_system=0 _new_is_home=0
                     [[ "$new" == /srv/* || "$new" == /opt/* || "$new" == /usr/* ]] && _new_is_system=1
@@ -705,7 +671,6 @@ _user_input() {
                         continue
                     fi
                 fi
-                # Update the CSM_* variable
                 declare "$var=$new"
                 _log STEP "Set ${var}=${new}"
                 updated=$((updated + 1))
@@ -807,8 +772,7 @@ _detect_group() {
 }
 
 _detect_runtime() {
-    # Honor an explicitly configured runtime when its binary exists, instead of
-    # silently overriding a podman preference on hosts that also have docker.
+    # Honor an explicitly configured runtime when its binary exists.
     if [[ "${CSM_RUNTIME:-}" == "podman" ]] && _check_cmd podman; then
         _log STEP "Using configured runtime: podman ($(podman --version))"
         csm_runtime="podman"
@@ -885,7 +849,6 @@ _configure_swarm() {
         2|swarm)
             _log STEP "_configure_swarm: Swarm mode selected."
 
-            # Check if already in a swarm
             if _detect_swarm; then
                 _log PASS "Docker is already active in Swarm mode."
                 return 0
@@ -1252,7 +1215,6 @@ _setup_files() {
     _ensure_core_source
 
     for file in "${file_list[@]}"; do
-        # Set appropriate permissions based on file type
         if [[ "$file" == "${CSM_CORE_FILE}" ]]; then
             file_mode="$mode_exec"
         else
@@ -1336,8 +1298,7 @@ _setup_network() {
 _setup_symlinks() {
     _log STEP "_setup_symlinks: checking and creating symlinks"
 
-    # In local mode, CSM_DIR IS $HOME/stacks — no home convenience symlink needed.
-    # In system mode, add a csm_link shortcut ($HOME/stacks → /srv/stacks).
+    # System mode adds a csm_link shortcut ($HOME/stacks → /srv/stacks); local mode doesn't need one.
     local links=()
     [[ "${system_mode:-0}" == 1 ]] && links+=("${csm_link}:${csm_dir}")
     links+=("${bin_link}:${csm_configs}/${CSM_CORE_FILE}")
@@ -1414,9 +1375,7 @@ _verify_ownership() {
 # REMOVE / UNINSTALL
 # =============================================================================
 
-# Remove the current tier's bin/home symlinks (bin_link, and csm_link in
-# system mode). Shared by uninstall and by --migrate, which calls this before
-# moving CSM_DIR so the *old* tier's symlinks don't dangle after the move.
+# Removes the current tier's bin/home symlinks. Shared by uninstall and --migrate.
 _remove_mode_symlinks() {
     if [[ -L "$bin_link" ]]; then
         if [[ "$dry_run" == 1 ]]; then
@@ -1450,7 +1409,6 @@ _remove_csm() {
     _log WARN "Starting CSM ${red}un${ylw}installation..."
     _log WARN "This will remove the core script and symlinks."
 
-    # Assign required variables
     _vars_setup
 
     if [[ "$forced_mode" == 0 ]]; then
@@ -1461,13 +1419,11 @@ _remove_csm() {
 
     _confirm_yes "Proceed with removal?" || { _log INFO "Cancelled."; exit 0; }
 
-    # Remove Symlinks
     _remove_mode_symlinks
 
     local _rm
     [[ "${system_mode:-0}" == 0 ]] && _rm="rm" || _rm="$var_sudo rm"
 
-    # Remove Core Engine Files
     if [[ -f "${csm_configs}/${CSM_CORE_FILE}" ]]; then
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would remove: ${csm_configs}/${CSM_CORE_FILE}"
@@ -1482,7 +1438,6 @@ _remove_csm() {
     # Remove user config and templates if force mode
     if [[ "$forced_mode" == 1 ]]; then
         _log WARN "Force mode: Removing user config and templates."
-        # Remove config files
         for file in "${file_list[@]}"; do
             filename="${csm_configs}/${file}"
             if [[ -f "$filename" ]]; then
@@ -1494,7 +1449,6 @@ _remove_csm() {
                 fi
             fi
         done
-        # Remove user config
         user_conf="${csm_configs}/${CSM_CONF_FILE}"
         if [[ -f "$user_conf" ]]; then
             if [[ "$dry_run" == 1 ]]; then
@@ -1519,18 +1473,14 @@ _remove_csm() {
 # MIGRATE (switch between local and system install)
 # =============================================================================
 
-# Moves an existing install's CSM_DIR between the local ($HOME/stacks) and
-# system (/srv/stacks) tiers, stopping stacks first and re-deriving
-# ownership/symlinks/config for the target tier via the same building blocks
-# a fresh install uses. Requires system_mode_forced to be set (main() enforces
-# -s/-l alongside --migrate).
+# Moves CSM_DIR between local ($HOME/stacks) and system (/srv/stacks), stopping stacks first.
+# Requires system_mode_forced to be set (main() enforces -s/-l alongside --migrate).
 _migrate_csm() {
     _log WARN "Starting CSM tier migration..."
 
     local _target="$system_mode_forced"
 
-    # Snapshot the CURRENT tier as loaded from the existing config, without
-    # the CLI-forced target contaminating the load.
+    # Snapshot the current tier without the CLI-forced target contaminating the load.
     system_mode_forced=""
     system_mode=0
     _vars_setup
@@ -1538,10 +1488,7 @@ _migrate_csm() {
     local old_system_mode="$system_mode" old_csm_dir="$CSM_DIR" \
           old_csm_configs="$CSM_CONFIGS" old_repo_path="$CSM_REPO_PATH"
 
-    # Restore the forced override for everything downstream, but keep
-    # system_mode itself at the OLD value a little longer — _remove_mode_symlinks
-    # below needs it (and bin_link/csm_link) to still describe the tier being
-    # migrated away from.
+    # system_mode itself stays at the old value until _remove_mode_symlinks runs below.
     system_mode_forced="$_target"
 
     if [[ "$old_system_mode" == "$_target" ]]; then
@@ -1553,13 +1500,8 @@ _migrate_csm() {
         _log EXIT "Existing CSM_DIR not found: ${old_csm_dir}. Nothing to migrate."
     fi
 
-    # CSM_DIR (or a path component of it, e.g. /srv itself mounted elsewhere
-    # and symlinked in) may not be the real directory. `find`'s default
-    # behavior never descends into a symlink given as its starting argument
-    # (confirmed: it silently visits nothing), and `mv` on a symlink relocates
-    # the link itself, not its target — leaving the real data orphaned at its
-    # original location with nothing pointing at it. Always operate on the
-    # canonical, fully-resolved path instead.
+    # Resolve CSM_DIR to its real path: find won't descend into a symlink start
+    # argument, and mv on a symlink relocates the link, not its target.
     local _resolved_csm_dir
     _resolved_csm_dir="$(readlink -f "$old_csm_dir" 2>/dev/null)"
     if [[ -n "$_resolved_csm_dir" && "$_resolved_csm_dir" != "$old_csm_dir" ]]; then
@@ -1567,8 +1509,7 @@ _migrate_csm() {
         old_csm_dir="$_resolved_csm_dir"
     fi
 
-    # Either side of the switch may involve root-owned paths under /srv, so
-    # require privileges whenever system mode is involved on either end.
+    # Require privileges whenever system mode is involved on either end.
     if [[ "$old_system_mode" == 1 || "$_target" == 1 ]] \
         && [[ "$running_as_root" == false ]] && [[ -z "$var_sudo" ]]; then
         _log EXIT "Migrating to/from a system install requires root or sudo."
@@ -1577,12 +1518,7 @@ _migrate_csm() {
     local new_csm_dir
     if [[ "$_target" == 1 ]]; then new_csm_dir="/srv/stacks"; else new_csm_dir="${user_home}/stacks"; fi
 
-    # A symlink at new_csm_dir is expected and harmless ONLY in the system ->
-    # local direction, where new_csm_dir is exactly the old system install's
-    # csm_link shortcut (${user_home}/stacks) — _remove_mode_symlinks clears
-    # it below before the mv. csm_link is never /srv-rooted, so in the local
-    # -> system direction (or any other case) an existing symlink there is
-    # unrelated CSM machinery, not something safe to silently displace.
+    # A symlink at new_csm_dir is only expected/harmless system -> local (the old csm_link shortcut).
     local _tolerate_existing_symlink=0
     [[ "$_target" == 0 && "$old_system_mode" == 1 ]] && _tolerate_existing_symlink=1
     if [[ -e "$new_csm_dir" ]] && { [[ "$_tolerate_existing_symlink" == 0 ]] || [[ ! -L "$new_csm_dir" ]]; }; then
@@ -1591,17 +1527,14 @@ _migrate_csm() {
 
     _log INFO "Migrating from $( [[ "$old_system_mode" == 1 ]] && echo system || echo local ) (${old_csm_dir}) to $( [[ "$_target" == 1 ]] && echo system || echo local ) (${new_csm_dir})."
 
-    # Enumerate stack directories (skip CSM's own dot-dirs) so they can be
-    # stopped before the move, and reused core script to do it — same
-    # scope-detection logic csm.sh already uses for local vs. swarm stacks.
+    # Enumerate stack directories (skip CSM's own dot-dirs) so they can be stopped before the move.
     local -a stacks=()
     local _d
     while IFS= read -r -d '' _d; do
         stacks+=("$(basename "$_d")")
     done < <(find "$old_csm_dir" -maxdepth 1 -mindepth 1 -type d ! -name '.*' -print0 2>/dev/null)
 
-    # Flag stacks whose compose file bind-mounts an absolute path under the
-    # old CSM_DIR — a directory move cannot fix those; relative binds are fine.
+    # Flag stacks whose compose file bind-mounts an absolute path under the old CSM_DIR.
     local -a bind_warnings=()
     local _stack _compose
     for _stack in "${stacks[@]}"; do
@@ -1633,12 +1566,9 @@ _migrate_csm() {
         fi
     done
 
-    # Remove the OLD tier's symlinks before the directory move so nothing
-    # dangles once bin_link/csm_link are recomputed for the new tier below.
-    # system_mode is still the OLD value here on purpose (see note above).
+    # Remove the OLD tier's symlinks before the move (system_mode is still the old value here).
     _remove_mode_symlinks
 
-    # Now switch to the target tier for everything from here on.
     system_mode="$_target"
 
     local _priv=""
@@ -1650,18 +1580,12 @@ _migrate_csm() {
         _log INFO "Stack directories and their contents (container bind-mounts, secrets like acme.json, container-internal UIDs) are left untouched — the move preserves them exactly"
     else
         $_priv mkdir -p "$(dirname "$new_csm_dir")"
-        # -T: always treat new_csm_dir as the destination path itself, never
-        # as an existing directory to move old_csm_dir *into* — otherwise a
-        # leftover symlink or directory we didn't anticipate at new_csm_dir
-        # would silently nest the real data one level deeper instead of
-        # failing loudly.
+        # -T: treat new_csm_dir as the destination itself, never as a dir to move old_csm_dir into.
         $_priv mv -T "$old_csm_dir" "$new_csm_dir" || _log EXIT "Failed to move ${old_csm_dir} to ${new_csm_dir}"
         _log PASS "Moved ${old_csm_dir} -> ${new_csm_dir}"
     fi
 
-    # Re-point globals at the new tier and re-run the standard per-tier setup
-    # so ownership, permissions, group, and symlinks all match a fresh
-    # install of the target mode.
+    # Re-point globals at the new tier and re-run the standard per-tier setup.
     CSM_DIR="$new_csm_dir"
     CSM_SYSTEM_INSTALL="$_target"
     [[ "$old_repo_path" == "${old_csm_dir}"/* ]] && CSM_REPO_PATH="${new_csm_dir}${old_repo_path#"$old_csm_dir"}"
@@ -1687,20 +1611,7 @@ _migrate_csm() {
     _write_conf "$csm_user_conf"
     _setup_symlinks
 
-    # A plain mv preserves whatever ownership each file already had — which
-    # matters for stack directories: container bind-mounts (Traefik's
-    # acme.json at mode 600, data owned by an arbitrary container-internal
-    # UID with no host account, etc.) must survive byte-for-byte, so they are
-    # NEVER touched here. Only CSM's own management directories — entirely
-    # CSM's files (user.conf, csm.sh, templates, the secret vault, backup
-    # archives), never container-managed data — get re-owned for the new
-    # tier, mirroring what a fresh install's _install_dir/_install_file would
-    # have set them to. This runs LAST, after _write_conf/_setup_symlinks:
-    # when migrating away from system mode this whole function still runs as
-    # root (required for the system side of the move), so anything those two
-    # steps freshly create/rewrite — user.conf via _write_conf's mktemp+mv,
-    # the new bin_link — would otherwise end up root-owned again even though
-    # it was just correctly chowned above.
+    # Re-own only CSM's management dirs (never stack data); runs last so _write_conf/_setup_symlinks can't re-root-own their output.
     if [[ "$dry_run" != 1 ]]; then
         local _mgmt_dir _mgmt_uid _mgmt_gid
         if [[ "$_target" == 1 ]]; then
@@ -1713,8 +1624,7 @@ _migrate_csm() {
             _log STEP "Normalizing ownership of ${_mgmt_dir} to ${_mgmt_uid}:${_mgmt_gid}"
             $_priv chown -R "${_mgmt_uid}:${_mgmt_gid}" "$_mgmt_dir"
         done
-        # bin_link lives outside CSM_DIR for a local target (${user_home}/.local/bin),
-        # so the loop above never reaches it — chown it back explicitly.
+        # bin_link lives outside CSM_DIR for a local target, so chown it separately.
         if [[ "$_target" == 0 && -L "$bin_link" ]]; then
             $_priv chown -h "${_mgmt_uid}:${_mgmt_gid}" "$bin_link"
         fi
@@ -1749,12 +1659,10 @@ _update_csm() {
 
     _log INFO "Container Stack Manager updater starting..."
 
-    # Check current version against updated version
     local has_existing_csm=false
     local current_version="unknown"
     if [[ -f "${csm_configs}/${CSM_CORE_FILE}" ]]; then
         has_existing_csm=true
-        # Get current version info
         current_version=$(awk -F= '$1=="CSM_VERSION"{gsub(/["'"'"']/, "", $2); print $2}' \
             "${csm_configs}/${CSM_CONF_FILE}" 2>/dev/null)
         current_version="${current_version:-unknown}"
@@ -1767,7 +1675,6 @@ _update_csm() {
 
     local did_update=false
     if [[ "$has_existing_csm" == true ]]; then
-        # Backup before overwriting
         if [[ "$forced_mode" == 1 ]] || _confirm_yes "Backup and overwrite ${csm_configs}/${CSM_CORE_FILE}?"; then
             # System installs (/srv/stacks) need elevated file operations
             local run_priv=""
@@ -1788,8 +1695,7 @@ _update_csm() {
         fi
     fi
 
-    # Always refresh symlinks — ensures bin_link points to the right csm.sh
-    # regardless of whether the script file was replaced
+    # Always refresh symlinks, regardless of whether the script file was replaced.
     _log STEP "Ensuring symlinks point to csm.sh"
     if [[ "${system_mode:-0}" == 0 ]]; then
         mkdir -p "$(dirname "$bin_link")"
@@ -1824,7 +1730,6 @@ _update_csm() {
 }
 
 _install_csm() {
-    # Assign required variables
     _vars_setup
     _check_user_conf "$csm_user_conf"
 
@@ -1981,13 +1886,11 @@ main() {
         esac
     done
 
-    # Acquire single-instance lock AFTER arg parsing so -d/--dry-run, -h/--help,
-    # and -v/--version never create lock files or directories.
+    # Acquire the lock after arg parsing so -d/-h/-v never create lock files.
     if [[ "$dry_run" != "1" ]]; then
         LOCKDIR="${LOCKDIR:-/var/lock}"
         LOCKFILE="$LOCKDIR/csm-install.lock"
-        # Fallback to a user-owned lockfile if /var/lock isn't usable.
-        # (Never a shared /tmp path: other users could pre-create it as a DoS.)
+        # Fallback to a user-owned lockfile if /var/lock isn't usable (never shared /tmp).
         if [[ ! -d "$LOCKDIR" || ! -w "$LOCKDIR" ]]; then
             mkdir -p "${user_home}/.cache" 2>/dev/null || true
             LOCKFILE="${user_home}/.cache/csm-install.lock"
@@ -2017,7 +1920,6 @@ main() {
         exit 1
     fi
 
-    # Trigger install, update, uninstall, or migrate
     if [[ "$remove_mode" == 1 ]]; then
         _remove_csm
     elif [[ "$update_mode" == 1 ]]; then

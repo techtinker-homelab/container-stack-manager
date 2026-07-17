@@ -299,10 +299,7 @@ _has_swarm_ingress() {
 # =============================================================================
 # CENTRAL STATE INITIALIZATION (authoritative lazy initialization point)
 # =============================================================================
-# All expensive runtime, swarm, and identity detection should go through
-# this function (or the individual lazy detectors it calls). This ensures
-# expensive commands (docker info, compose version, stack ls, etc.) run
-# at most once per csm invocation.
+# Expensive runtime/swarm/identity detection funnels through here so it runs at most once per invocation.
 
 # Lightweight identity initialization (gid/uid etc.)
 _ensure_identity() {
@@ -391,11 +388,7 @@ _confirm_no() {
 # CONFIGURATION
 # =============================================================================
 
-# Safe config loader: parses KEY=VALUE from a config file WITHOUT sourcing it,
-# so a group-writable user.conf can never execute shell code (as root under
-# sudo). Only known CSM_* keys on the allowlist are honored, and values are
-# never evaluated — deferred ${...} expansions are intentionally NOT supported
-# (see _template_url for how template URLs are derived in code instead).
+# Parses KEY=VALUE without sourcing; only allowlisted CSM_* keys are honored.
 _load_conf() {
     local conf_file="$1" line key value a ok
     [[ -f "$conf_file" ]] || return 0
@@ -426,8 +419,7 @@ _load_conf() {
             _csm_conf_drift=1
             continue
         fi
-        # Strip one layer of matching surrounding quotes (plus any trailing
-        # inline comment); never evaluate the value.
+        # Strip one layer of surrounding quotes; never evaluate the value.
         if [[ "$value" =~ ^[[:space:]]*\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
             || [[ "$value" =~ ^[[:space:]]*\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
             value="${BASH_REMATCH[1]}"
@@ -474,14 +466,10 @@ _setup_variables() {
     csm_version="${CSM_VERSION:-unknown}"
 }
 
-# find(1) prune clause shared by every recursive permission fix below:
-# appdata/ and certs/ are container-managed (chmod/chown here breaks running
-# services — see README's "Directory & Permission Model"); .secrets/ is
-# CSM-managed but uses its own, stricter 700/600 scheme applied separately.
+# find(1) prune clause: skip container-managed appdata/certs and separately-managed .secrets.
 readonly -a _csm_perm_prune=(-type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune -o)
 
-# True for a system install (/srv/stacks-style, shared via setgid), matching
-# csm_update's existing inference for installs predating CSM_SYSTEM_INSTALL.
+# True for a system install (/srv/stacks-style, shared via setgid).
 _is_system_install() {
     local _is_system="${CSM_SYSTEM_INSTALL:-0}"
     if [[ "$_is_system" != 1 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
@@ -542,8 +530,7 @@ _ensure_perms() {
 
         _log INFO "Skipping: ${ylw}appdata/${rst} (container-owned), ${ylw}certs/${rst} and ${ylw}.secrets/${rst} (managed separately)"
 
-        # Apply permissions, pruning appdata/certs/.secrets so container-managed
-        # (or separately-managed) data is never touched.
+        # Prune appdata/certs/.secrets so that data is never touched.
         find "$target" "${_csm_perm_prune[@]}" -type f -exec chmod 660 {} + 2>/dev/null || true
         find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod "$expected_mode" {} + 2>/dev/null || true
         [[ "$expected_mode" == "2770" ]] \
@@ -597,13 +584,9 @@ stack_fix_perms() {
     find "$target" -path '*/certs' -prune \
         -o -path '*/certs/*' -type f -exec chmod 600 {} +
 
-    # Ownership. Only attempt chown when running as root (system install / sudo).
-    # Prune appdata/certs/.secrets so container-owned files keep their UIDs,
-    # matching the chmod exclusions above.
+    # Only chown when running as root; prune keeps container-owned UIDs intact.
     if [[ "$(id -u)" -eq 0 ]]; then
-        # -h: operate on symlinks themselves, never dereference them. Without it,
-        # a symlink planted in the tree (e.g. -> /etc/shadow) would have its
-        # TARGET chowned to the csm user when this runs as root.
+        # -h: never dereference symlinks, so a planted link can't redirect the chown.
         find "$target" "${_csm_perm_prune[@]}" -exec chown -h "${csm_uid}:${csm_gid}" {} + 2>/dev/null \
             || _log WARN "chown failed on ${ylw}$target${rst}"
     else
@@ -643,7 +626,6 @@ _find_compose_file() {
     # *-compose.yaml/yml catches docker-compose.*, podman-compose.*, appname-compose.*
     for f in "$dir"/*-compose.yaml "$dir"/*-compose.yml; do
         [[ -f "$f" ]] || continue
-        # Create a compose.yaml symlink so bare docker/podman compose commands work
         if [[ ! -e "$dir/compose.yaml" ]]; then
             ln -sf "$(basename "$f")" "$dir/compose.yaml" 2>/dev/null \
                 && _log STEP "_find_compose_file: created compose.yaml -> $(basename "$f")"
@@ -686,8 +668,6 @@ _detect_scope() {
     fi
 
     # Explicit marker files override auto-detect
-
-
     if [[ -f "${stack_dir}/.local" ]]; then
         _log STEP "_detect_scope: .local marker found -> local"; scope="local"
         return 0
@@ -705,9 +685,7 @@ _detect_scope() {
             scope="swarm"
             return 0
         fi
-        # Note: the presence of a swarm ingress network is a node-wide signal,
-        # not a per-stack one — undeployed stacks default to local. Use a
-        # .swarm marker file to force swarm scope for a new stack.
+        # Ingress presence is node-wide, not per-stack; use a .swarm marker to force scope.
     else
         _log STEP "_detect_scope: swarm inactive -> local"; scope="local"
         return 0
@@ -941,9 +919,7 @@ stack_purge() {
 # STACK OPERATIONS (public)
 # =============================================================================
 
-# Safely export KEY=VALUE pairs from an .env file WITHOUT evaluating shell code.
-# Sourcing .env directly would execute command substitutions with the caller's
-# privileges (root under sudo) — a code-execution vector for cloned stacks.
+# Exports KEY=VALUE pairs from an .env file without sourcing/evaluating it.
 _load_stack_env() {
     local env_file="$1" line key value
     [[ -f "$env_file" ]] || return 0
@@ -958,9 +934,7 @@ _load_stack_env() {
         key="${line%%=*}"
         value="${line#*=}"
         if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-            # Strip one layer of matching surrounding quotes (plus any trailing
-            # inline comment); never evaluate the value. Note: values are
-            # line-based, matching compose env-file semantics (no multiline).
+            # Strip one layer of surrounding quotes; never evaluate the value.
             if [[ "$value" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
                 || [[ "$value" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
                 value="${BASH_REMATCH[1]}"
@@ -1044,11 +1018,7 @@ stack_ops() {
             esac
             ;;
         remove)
-            # docker-rm-equivalent: stop + remove containers AND any
-            # Docker-managed volumes declared in the compose file, but never
-            # touches appdata/, compose files, or anything else on disk —
-            # distinct from "down" (keeps volumes) and "delete" (wipes the
-            # whole stack directory, with a backup).
+            # docker-rm-equivalent: removes containers + volumes, never touches files on disk.
             case "$scope" in
                 swarm)
                     if docker stack rm "$stack_name"; then
@@ -1303,14 +1273,11 @@ stack_info() {
     lines="${3:-50}"
 
     _require_name "$stack_name"
-    # Continue with action-specific logic
     case "$action" in
         inspect)
             file="$(_require_compose "$stack_name")"
             _detect_scope "$stack_name"
-            # Print the resolved compose config, then validate it (this used
-            # to be the separate "verify" action — merged since they're both
-            # "tell me about this stack's config", just to different depths).
+            # Print the resolved compose config, then validate it.
             "$csm_cmd" compose -f "$file" config
             case "$scope" in
                 local) _compose_config "$file" ;;
@@ -1535,9 +1502,7 @@ stack_list() {
         done
     fi
 
-    # Add unmanaged projects (expensive — only if requested). Independent of
-    # whether any managed stacks were found, so unmanaged projects still show
-    # up on a host with an empty (or freshly wiped) stacks directory.
+    # Add unmanaged projects (expensive — only if requested).
     if [[ "$show_unmanaged" == true ]]; then
         local all_projects=""
         all_projects="$(
@@ -1546,9 +1511,7 @@ stack_list() {
                     $csm_cmd compose ls --all --format json 2>/dev/null |
                     jq -r '.[]?.Name // empty' 2>/dev/null
                 } || {
-                    # docker compose ls --format only accepts the literal
-                    # "table"/"json" values (no Go-template support like
-                    # `docker ps`), so pull the NAME column positionally.
+                    # No Go-template support for compose ls; pull the NAME column positionally.
                     $csm_cmd compose ls --all --format table 2>/dev/null | tail -n +2 | awk '{print $1}'
                 }
             } | tr '\n' ' '
@@ -1654,10 +1617,7 @@ stack_ps() {
             | _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS"
     fi
 
-    # Swarm services/tasks. Batched: one `service ls` + one `service inspect` +
-    # one `service ps` call total, then grouped locally by stack — instead of a
-    # `docker stack ps` per stack (N+1). (The old code called `docker service ps`
-    # with a *stack* name, which never matched a service.)
+    # Swarm services/tasks: one ls + one inspect + one ps call, grouped locally by stack.
     if [[ "${swarm_active:-false}" == "true" ]]; then
         local sids
         sids="$(docker service ls -q 2>/dev/null)"
@@ -1771,11 +1731,7 @@ manage_config() {
 # TEMPLATE MANAGEMENT (public, stub)
 # =============================================================================
 
-# Derive a template repository URL from the stored primitives. Full URLs are
-# computed in code (never stored in / sourced from user.conf) so config only
-# holds safe primitives. This is the safe replacement for the old deferred
-# ${...} CSM_TEMPLATE_*_URL/_RAW config values. Ready for the future
-# 'templates' feature.
+# Derives a template repository URL from stored primitives (never stored in user.conf directly).
 #   Usage: _template_url [source] [kind]
 #     source: gitlab|codeberg|github   (default: CSM_TEMPLATE_SOURCE)
 #     kind:   web|raw                  (default: raw)
@@ -1963,11 +1919,7 @@ csm_update() {
 # MIGRATE (switch between local and system install)
 # =============================================================================
 
-# Switches this install between the local and system tiers by re-execing
-# install-csm.sh's own --migrate flow (see install-csm.sh's _migrate_csm) —
-# csm.sh never duplicates that logic, it only resolves which installer to run
-# and which direction was requested. Reachable as `csm mg <target>`,
-# `csm -m <target>`, or `csm --migrate <target>` (target: system/local/s/l).
+# Re-execs install-csm.sh --migrate. Reachable as `csm mg|-m|--migrate <system|local|s|l>`.
 csm_migrate() {
     local target="${1:-}" flag=""
     case "$target" in
@@ -1995,8 +1947,7 @@ csm_migrate() {
         _log EXIT "Installer not found at ${ylw}${installer}${rst}. Verify CSM_REPO_PATH in ${ylw}user.conf${rst}."
     fi
 
-    # Either direction may touch a root-owned /srv/stacks, so run under sudo
-    # whenever system is involved on either end — same reasoning as csm_update.
+    # Run under sudo whenever system is involved on either end.
     if _is_system_install || [[ "$flag" == "-s" ]]; then
         exec sudo bash "$installer" --migrate "$flag"
     else
@@ -2102,11 +2053,7 @@ main() {
     _detect_os
     _setup_variables
 
-    # Long-form global modifiers can appear anywhere in the argument list and
-    # combine freely with any verb (csm --dry-run up mystack, csm up mystack
-    # --force, ...). Strip them out here so verb/flag recognition below only
-    # ever sees the actual command and its own arguments. No short letter is
-    # assigned to these (-d/-f would collide with down/fix-perms's siblings).
+    # Strip long-form global modifiers from anywhere in the arg list first.
     local -a _args=()
     local _arg
     for _arg in "$@"; do
@@ -2122,9 +2069,7 @@ main() {
     local cmd="${1:-}"
     if [[ -z "$cmd" ]]; then show_help; exit 0; fi
 
-    # Recognize single-dash short flags for the verbs that have one via getopts,
-    # then normalize straight to the canonical 2-letter bare word shown in --help,
-    # so both spellings dispatch through the same case arm below.
+    # Normalize single-dash short flags to their canonical 2-letter bare word.
     if [[ "$cmd" =~ ^-[abcdeghilmnprtuv]+$ ]]; then
         local _opt _resolved=""
         local OPTIND=1
