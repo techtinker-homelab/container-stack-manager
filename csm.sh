@@ -469,6 +469,18 @@ _setup_variables() {
 # find(1) prune clause: skip container-managed appdata/certs and separately-managed .secrets.
 readonly -a _csm_perm_prune=(-type d \( -name 'appdata' -o -name 'certs' -o -name '.secrets' \) -prune -o)
 
+# Applies the standard scheme under $1: dirs get mode $2 (+ setgid if 2770), files get 660
+# (*.sh keeps 770), .secrets/ dir gets 700. Never touches ownership or certs/.secrets contents.
+_apply_standard_perms() {
+    local target="$1" dir_mode="$2"
+    find "$target" "${_csm_perm_prune[@]}" -type f ! -name '*.sh' -exec chmod 660 {} + 2>/dev/null || true
+    find "$target" "${_csm_perm_prune[@]}" -type f -name '*.sh' -exec chmod 770 {} + 2>/dev/null || true
+    find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod "$dir_mode" {} + 2>/dev/null || true
+    [[ "$dir_mode" == "2770" ]] \
+        && { find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod g+s {} + 2>/dev/null || true; }
+    [[ -d "${target}/.secrets" ]] && chmod 700 "${target}/.secrets" 2>/dev/null || true
+}
+
 # True for a system install (/srv/stacks-style, shared via setgid).
 _is_system_install() {
     local _is_system="${CSM_SYSTEM_INSTALL:-0}"
@@ -487,8 +499,7 @@ _ensure_perms() {
         return 1
     fi
 
-    # Local installs are deliberately plain (no setgid — single user, nothing
-    # to share via group); only system installs need the setgid 2770 scheme.
+    # Local installs don't use setgid — only system installs need the setgid 2770 scheme.
     local expected_mode="770"
     _is_system_install && expected_mode="2770"
 
@@ -530,12 +541,7 @@ _ensure_perms() {
 
         _log INFO "Skipping: ${ylw}appdata/${rst} (container-owned), ${ylw}certs/${rst} and ${ylw}.secrets/${rst} (managed separately)"
 
-        # Prune appdata/certs/.secrets so that data is never touched.
-        find "$target" "${_csm_perm_prune[@]}" -type f -exec chmod 660 {} + 2>/dev/null || true
-        find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod "$expected_mode" {} + 2>/dev/null || true
-        [[ "$expected_mode" == "2770" ]] \
-            && { find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod g+s {} + 2>/dev/null || true; }
-        [[ -d "${target}/.secrets" ]] && chmod 700 "${target}/.secrets" 2>/dev/null || true
+        _apply_standard_perms "$target" "$expected_mode"
 
         _log PASS "Permissions corrected on ${ylw}$target${rst}"
     else
@@ -555,34 +561,27 @@ stack_fix_perms() {
         target="$csm_dir"
     fi
 
+    local expected_mode="770"
+    _is_system_install && expected_mode="2770"
+
     _log INFO "Fixing permissions on ${ylw}$target${rst}"
     _log INFO "Skipping: ${ylw}appdata/${rst} (container-owned), ${ylw}certs/${rst} (700/600), ${ylw}.secrets/${rst} (700/600)"
 
     if [[ "${dry_run:-0}" == "1" ]]; then
-        _log INFO "Would apply: dirs=${ylw}2770+setgid${rst}  files=${ylw}660${rst}  scripts=${ylw}770${rst}"
+        _log INFO "Would apply: dirs=${ylw}${expected_mode}$( [[ "$expected_mode" == "2770" ]] && echo "+setgid" )${rst}  files=${ylw}660${rst}  scripts=${ylw}770${rst}"
         _log INFO "Would apply: ${ylw}.secrets/${rst}=700  ${ylw}.secrets/*${rst}=600  ${ylw}certs/${rst}=700  ${ylw}certs/*${rst}=600"
         return 0
     fi
 
-    # Standard directories: 2770 + setgid. Prune appdata/certs/.secrets to skip descent.
-    find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod 2770 {} +
+    _apply_standard_perms "$target" "$expected_mode"
 
-    # Config/data files: 660. Same prune exclusions.
-    find "$target" "${_csm_perm_prune[@]}" -type f ! -name '*.sh' -exec chmod 660 {} +
-
-    # Shell scripts: 770 (group-executable).
-    find "$target" "${_csm_perm_prune[@]}" -type f -name '*.sh' -exec chmod 770 {} +
-
-    # .secrets: directory 700, files 600.
     if [[ -d "${target}/.secrets" ]]; then
-        chmod 700 "${target}/.secrets"
         find "${target}/.secrets" -type f -exec chmod 600 {} +
     fi
 
     # certs: directory 700, files 600.
     find "$target" -type d -name 'certs' -exec chmod 700 {} +
-    find "$target" -path '*/certs' -prune \
-        -o -path '*/certs/*' -type f -exec chmod 600 {} +
+    find "$target" -path '*/certs/*' -type f -exec chmod 600 {} +
 
     # Only chown when running as root; prune keeps container-owned UIDs intact.
     if [[ "$(id -u)" -eq 0 ]]; then
