@@ -614,6 +614,11 @@ _get_stack_dir() {
     echo "$dir"
 }
 
+# Echoes NUL-delimited paths of top-level stack directories under $1 (excludes dotdirs).
+_list_stack_dirs() {
+    find "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
+}
+
 # Returns the first compose file found, in priority order.
 # Falls back to any *-compose.yaml/yml file and creates a compose.yaml symlink
 # so bare docker/podman compose commands still work in that directory.
@@ -870,26 +875,32 @@ stack_delete() {
 }
 
 stack_purge() {
-    local target_stacks backups_deleted stack_dir
+    local target_stacks backups_deleted stack_dir d purge_all=false
     target_stacks=("$@")
     backups_deleted=false
 
     if [[ ${#target_stacks[@]} -eq 0 ]]; then
-        _log INFO "No stacks specified. Usage: csm --purge <stack> [stack...]"
-        return 0
-    fi
+        purge_all=true
+        _log WARN "No stacks specified. Gathering ${mgn}ALL${ylw} stacks for purge."
+        if ! _confirm_no "Are you sure you want to iterate through ${ylw}ALL${red} stacks?"; then
+            _log INFO "Cancelled."
+            return 0
+        fi
+        while IFS= read -r -d '' d; do
+            target_stacks+=("$(basename "$d")")
+        done < <(_list_stack_dirs "$csm_dir")
+        if [[ ${#target_stacks[@]} -eq 0 ]]; then
+            _log INFO "No stacks found in ${ylw}$csm_dir${rst}."
+            return 0
+        fi
 
-    # Iterate through stacksdir and add all stacks to purge list (disabled, but keep code)
-    # if [[ ${#target_stacks[@]} -eq 0 ]]; then
-    #     _log WARN "No stacks specified. Gathering ${mgn}ALL${ylw} stacks for purge."
-    #     if ! _confirm_no "Are you sure you want to iterate through ${ylw}ALL${red} stacks?"; then
-    #         _log INFO "Cancelled."
-    #         return 0
-    #     fi
-    #     while IFS= read -r -d '' d; do
-    #         target_stacks+=("$(basename "$stack_dir")")
-    #     done < <(find "$csm_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0)
-    # fi
+        _log WARN "${red}This will PERMANENTLY DELETE ALL CONTAINERS AND ALL DATA${ylw} for: ${target_stacks[*]}"
+        _log WARN "Backups will ${grn}NOT${ylw} be deleted — remove ${csm_backups} manually if you also want those gone."
+        if ! _confirm_no "Confirm: PURGE ALL ${#target_stacks[@]} STACKS AND THEIR DATA? This cannot be undone."; then
+            _log INFO "Cancelled."
+            return 0
+        fi
+    fi
 
     for stack in "${target_stacks[@]}"; do
         stack_dir="$(_get_stack_dir "$stack")"
@@ -903,8 +914,8 @@ stack_purge() {
             continue
         fi
 
-        # Nuclear option - delete backups
-        if [[ -d "$csm_backups/$stack" ]] \
+        # Nuclear option - delete backups. Never offered during a bulk purge-all.
+        if [[ "$purge_all" == false ]] && [[ -d "$csm_backups/$stack" ]] \
             && _confirm_no "Also DELETE ${ylw}ALL${red} ${cyn}$stack${red} BACKUPS in ${blu}$csm_backups/$stack${red}? This is ${mgn}IRREVERSIBLE${red}!"
         then
             rm -rf "$csm_backups/$stack"
@@ -1420,7 +1431,7 @@ stack_list() {
             empty_dirs+=("$dir_name")
             _log STEP "stack_list: found empty dir: $dir_name"
         fi
-    done < <(find "$csm_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 | sort -z)
+    done < <(_list_stack_dirs "$csm_dir" | sort -z)
 
     local data=""
 
@@ -1976,7 +1987,10 @@ ${bld}Stack Lifecycle:${rst}
     rm      | --remove      <stack>     Remove containers + Docker volumes only (like
                                             'docker rm'); leaves appdata/ and compose
                                             files on disk untouched — no backup, no prompt
-    xx      | --purge       [stacks...] Purge stacks + data (optionally nuke backups)
+    xx      | --purge       [stacks...] Purge stacks + data (optionally nuke that stack's
+                                            backups); omit stacks to purge ALL (double
+                                            confirms; never touches backups — delete those
+                                            manually)
 
 ${bld}Stack Operations:${rst}
     up | -u | --up          <stack>     Deploy stack (up -d --remove-orphans)

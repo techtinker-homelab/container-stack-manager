@@ -162,6 +162,11 @@ _check_cmd() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# Echoes NUL-delimited paths of top-level stack directories under $1 (excludes dotdirs).
+_list_stack_dirs() {
+    find "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
+}
+
 if [[ "$(id -u)" -eq 0 ]]; then
     var_sudo=""
     running_as_root=true
@@ -1532,7 +1537,7 @@ _migrate_csm() {
     local _d
     while IFS= read -r -d '' _d; do
         stacks+=("$(basename "$_d")")
-    done < <(find "$old_csm_dir" -maxdepth 1 -mindepth 1 -type d ! -name '.*' -print0 2>/dev/null)
+    done < <(_list_stack_dirs "$old_csm_dir")
 
     # Flag stacks whose compose file bind-mounts an absolute path under the old CSM_DIR.
     local -a bind_warnings=()
