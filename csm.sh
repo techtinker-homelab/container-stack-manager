@@ -87,6 +87,11 @@ _color_setup() {
     fi
 }
 
+# Lets _log EXIT terminate the whole script even from inside a command
+# substitution subshell (a plain `exit` there only kills the subshell, and
+# `set -e` does not reliably propagate through nested $(...) calls).
+trap 'exit 1' TERM
+
 _log() {
     local level message original_level color prefix ts
     level="${1:-INFO}"
@@ -117,7 +122,11 @@ _log() {
     printf " %s%s%s%-4s >> %s%s%s %s%s<<%s\n" \
         "${color}" "${bld}" "${prefix}" "${level}" "${rst}" "${ts}" "${message}" "${color}" "${bld}" "${rst}" >&2
 
-    [[ "$level" == "EXIT" ]] && exit 1 || return 0
+    if [[ "$level" == "EXIT" ]]; then
+        kill -TERM "$$" 2>/dev/null
+        exit 1
+    fi
+    return 0
 }
 
 _detect_os() {
