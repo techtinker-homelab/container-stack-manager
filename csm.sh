@@ -2009,82 +2009,83 @@ ${bld}Container Stack Manager (CSM) v-${mgn}${csm_version}${rst}
 ${bld}Usage:${rst} csm <command> [<stack-name>] [options]
 
 ${bld}Stack Lifecycle:${rst}
-    cr | -c | --create      <stack>     Create a new stack directory + compose scaffold
-    ed | -e | --edit        <stack>     Open compose.yml in \$EDITOR
-    rn | -r | --rename      <old> <new> Rename a stack directory
-    rc      | --recreate    <stack>     Delete and recreate stack from scratch (prompts)
-    bu      | --backup      [stack]     Archive stack to .backups/ as tar.gz;
-                                            omit stack to back up ALL stacks
-    dt      | --delete      <stack>     Backup, remove containers, delete stack + data
-    rm      | --remove      <stack>     Remove containers + Docker volumes only (like
-                                            'docker rm'); leaves appdata/ and compose
-                                            files on disk untouched — no backup, no prompt
-    xx      | --purge       [stacks...] Purge stacks + data (optionally nuke that stack's
-                                            backups); omit stacks to purge ALL (double
-                                            confirms; never touches backups — delete those
-                                            manually)
+ cr | create | new | -c | --create  <stack>     Create a new stack directory + compose scaffold
+ ed | edit      | -e | --edit       <stack>     Open compose.yml in \$EDITOR
+ rn | rename    | -r | --rename     <old> <new> Rename a stack directory
+ rc | recreate  |    | --recreate   <stack>     Delete and recreate stack from scratch (prompts)
+ bu | backup    |    | --backup     [stack]     Archive stack to .backups/ as tar.gz;
+                                                    omit stack to back up ALL stacks
+ dt | delete    |    | --delete      <stack>    Backup, remove containers, delete stack + data
+ rm | remove    |    | --remove      <stack>    Remove containers + Docker volumes only (like
+                                                    'docker rm'); leaves appdata/ and compose
+                                                    files on disk untouched — no backup, no prompt
+ xx | purge     |    | --purge      [stacks...] Purge stacks + data (optionally nuke that stack's
+                                                    backups); omit stacks to purge ALL (double
+                                                    confirms; never touches backups — delete those
+                                                    manually)
 
 ${bld}Stack Operations:${rst}
-    up | -u | --up          <stack>     Deploy stack (up -d --remove-orphans)
-    dn | -d | --down        <stack>     Stop and remove containers (down)
-    bn | -b | --bounce      <stack>     Bring stack down then back up
-    st      | --start       <stack>     Start stopped containers
-    sp      | --stop        <stack>     Stop containers without removing
-    rs      | --restart     <stack>     Restart containers
-    ud      | --update      <stack>     Pull latest images then redeploy
+ up             | -u | --up         <stack>     Deploy stack (up -d --remove-orphans)
+ dn | down      | -d | --down       <stack>     Stop and remove containers (down)
+ bn | bounce    | -b | --bounce     <stack>     Bring stack down then back up
+ st | start          | --start      <stack>     Start stopped containers
+ sp | stop           | --stop       <stack>     Stop containers without removing
+ rs | restart        | --restart    <stack>     Restart containers
+ ud | update         | --update     <stack>     Pull latest images then redeploy
 
 ${bld}Information:${rst}
-    in | -i | --inspect     <stack>     Inspect + validate stack config
-    lg | -g | --logs        <stack> [n] Display logs (default: last 50 lines)
-    ls | -l | --list [flags]            List all stacks (default: no ports)
-              [ p | ports ]             Lists all stacks with ports displayed
-              [ no-unmanaged ]          Skip unmanaged compose project detection
-    ps | -p | --process [stack]         Show container/service status; omit <stack> to
-                                            list all, add a/all to include stopped ones
-    tm | -t | --template    [action]    Template management (not yet implemented)
-    nt | -n | --net         [action]    Network information (subcommands)
-              [host]                    Display host networking info
-              [inspect <name>]          Inspect specific container network
-              [list]                    List container networks on host
+ in | inspect   | -i | --inspect    <stack>     Inspect + validate stack config
+ lg | logs      | -g | --logs       <stack> [n] Display logs (default: last 50 lines)
+ ls | list      | -l | --list [flags]           List all stacks (default: no ports)
+                      [ p | ports ]             Lists all stacks with ports displayed
+                      [ no-unmanaged ]          Skip unmanaged compose project detection
+ ps | process   | -p | --process    [stack]     Show container/service status; omit <stack> to
+                                                    list all, add a/all to include stopped ones
+ tm | template  | -t | --template   [action]    Template management (not yet implemented)
+ nt | net       | -n | --net        [action]    Network information (subcommands)
+                      [ host ]                      Display host networking info
+                      [ inspect ]   <name>          Inspect specific container network
+                      [ list ]                      List container networks on host
 
 ${bld}Configuration:${rst}
-    cg      | --config      [action]    CSM Configuration settings management
-             [show]                     Display active configuration (default)
-             [edit]                     Edit/Update CSM config variables
-             [reload]                   Reload current config variables
+ cg | config         | --config      [action]   CSM Configuration settings management
+                      [ show ]                      Display active configuration (default)
+                      [ edit ]                      Edit/Update CSM config variables
+                      [ reload ]                    Reload current config variables
 
 ${bld}Secrets:${rst}
-    sc      | --secret      [action]    Create a Docker secret (swarm required)
-             [ ls | list ]              List all Docker secrets
-             [ nw | new ] <name>        Explicitly create a Docker secret
-             [ rm | remove ] <name>     Remove a Docker secret and its backup file
+ sc | secret         | --secret       [action]  Create a Docker secret (swarm required)
+                      [ ls | list ]                 List all Docker secrets
+                      [ nw | new ] <name>           Explicitly create a Docker secret
+                      [ rm | remove ] <name>        Remove a Docker secret and its backup file
 
 ${bld}Maintenance:${rst}
-    fp      | --fix-perms   [stack]     Fix permissions on CSM dir or one stack
-                                            Skips: appdata/ (container-owned), certs/ and
-                                            .secrets/ (set to 700/600). Run with sudo to
-                                            also fix ownership (uid:gid).
-    mg | -m | --migrate  <system|user>  Move this install between user (usr) (\$HOME/stacks)
-                                            and system (sys) (/srv/stacks) tiers, via
-                                            install-csm.sh --migrate (stops affected
-                                            stacks first; sudo required for system side).
+ fp |                | --fix-perms    [stack]   Fix permissions on CSM dir or one stack
+                                                    Skips: appdata/ (container-owned), certs/ and
+                                                    .secrets/ (set to 700/600). Run with sudo to
+                                                    also fix ownership (uid:gid).
+ mg | migrate   | -m | --migrate <system|user>  Move this install between user (usr) (\$HOME/stacks)
+                                                    and system (sys) (/srv/stacks) tiers, via
+                                                    install-csm.sh --migrate (stops affected
+                                                    stacks first; sudo required for system side).
 
 ${bld}Options:${rst}
-    al | -a | --aliases                 Print shell aliases to eval in your shell rc
-    hp | -h | --help                    Show this help
-    vn | -v | --version                 Show version
-             [ u | update ]             Re-run the installer to upgrade csm (sudo for system installs)
-    dr      | --dry-run                 Show what would be done, for any command, without doing it
-    fc      | --force                   Skip confirmation prompts, for any command
-    db      | --debug                   Show verbose step-by-step logging, for any command
+ al | aliases   | -a | --aliases                Print shell aliases to eval in your shell rc
+ hp | help      | -h | --help                   Show this help
+ vn | version   | -v | --version                Show version
+                      [ u | update ]            Re-run the installer to upgrade csm (sudo for system installs)
+ dr                  | --dry-run                Show what would be done, for any command, without doing it
+ fc                  | --force                  Skip confirmation prompts, for any command
+ db                  | --debug                  Show verbose step-by-step logging, for any command
 
 ${bld}Notes:${rst}
-    Single-letter short flags (-b -c -d -e -g -i -l -m -n -p -r -t -u) are
-    exactly equivalent to their 2-letter bare-word verb and never combine
-    with each other (each command does one thing at a time). -v/-h/-a are
-    unrelated pre-existing flags and keep their current meaning. Old
-    single-letter/full-word bare verbs (e.g. bare "bounce", "u", "down") no
-    longer work — use the 2-letter form, the short flag, or --long-form.
+    Every command accepts its 2-letter code, bare long-form word, and --long-form
+        interchangeably (e.g. cr, create, and --create are all the same command).
+    Single-letter short flags (-b -c -d -e -g -i -l -m -n -p -r -t -u)
+        are exactly equivalent too, but never combine with each other
+        (each command does one thing at a time).
+    System flags --dry-run/--force/--debug remain --long-form only (no bare word,
+        to avoid ever mistaking a stack literally named "force" or "debug").
 
 ${bld}Container Stack Manager (csm.sh) version:${rst} ${mgn}${csm_version}${rst}
 EOF
@@ -2147,10 +2148,10 @@ main() {
     fi
 
     case "$cmd" in
-        al|--aliases)    _print_aliases; exit 0 ;;
-        hp|*help|"")     show_help; exit 0 ;;
-        mg|--migrate)    csm_migrate "${2:-}"; exit 0 ;;
-        vn|--version)
+        al|aliases|--aliases)    _print_aliases; exit 0 ;;
+        hp|*help|"")              show_help; exit 0 ;;
+        mg|migrate|--migrate)    csm_migrate "${2:-}"; exit 0 ;;
+        vn|version|--version)
             case "${2:-}" in
                 u | update) csm_update ;;
                 *)          echo "Container Stack Manager v-${mgn}${csm_version}${rst}" ;;
@@ -2163,30 +2164,30 @@ main() {
     shift || true
 
     case "$cmd" in
-        cr|--create)        stack_create            "$@" ;;
-        ed|--edit)          stack_edit              "$@" ;;
-        rn|--rename)        stack_rename            "$@" ;;
-        bu|--backup)        stack_backup            "$@" ;;
-        ls|--list)          stack_list              "$@" ;;
-        rc|--recreate)      stack_recreate          "$@" ;;
-        dt|--delete)        stack_delete            "$@" ;;
-        rm|--remove)        stack_ops "remove"      "$@" ;;
-        xx|--purge)         stack_purge             "$@" ;;
-        bn|--bounce)        stack_ops "bounce"      "$@" ;;
-        up|--up)            stack_ops "up"          "$@" ;;
-        dn|--down)          stack_ops "down"        "$@" ;;
-        rs|--restart)       stack_ops "restart"     "$@" ;;
-        sp|--stop)          stack_ops "stop"        "$@" ;;
-        st|--start)         stack_ops "start"       "$@" ;;
-        ud|--update)        stack_ops "update"      "$@" ;;
-        in|--inspect)       stack_info "inspect"    "$@" ;;
-        lg|--logs)          stack_info "logs"       "$@" ;;
-        ps|--process)       stack_ps                "$@" ;;
-        nt|--net)           net_info                "$@" ;;
-        cg|--config)        manage_config           "$@" ;;
-        tm|--template)      manage_template         "$@" ;;
-        sc|--secret)        secret_dispatch         "$@" ;;
-        fp|--fix-perms)     stack_fix_perms         "$@" ;;
+        cr|create|new|--create)     stack_create            "$@" ;;
+        ed|edit     |--edit)        stack_edit              "$@" ;;
+        rn|rename   |--rename)      stack_rename            "$@" ;;
+        bu|backup   |--backup)      stack_backup            "$@" ;;
+        ls|list     |--list)        stack_list              "$@" ;;
+        rc|recreate |--recreate)    stack_recreate          "$@" ;;
+        dt|delete   |--delete)      stack_delete            "$@" ;;
+        rm|remove   |--remove)      stack_ops "remove"      "$@" ;;
+        xx|purge    |--purge)       stack_purge             "$@" ;;
+        bn|bounce   |--bounce)      stack_ops "bounce"      "$@" ;;
+        up          |--up)          stack_ops "up"          "$@" ;;
+        dn|down     |--down)        stack_ops "down"        "$@" ;;
+        rs|restart  |--restart)     stack_ops "restart"     "$@" ;;
+        sp|stop     |--stop)        stack_ops "stop"        "$@" ;;
+        st|start    |--start)       stack_ops "start"       "$@" ;;
+        ud|update   |--update)      stack_ops "update"      "$@" ;;
+        in|inspect  |--inspect)     stack_info "inspect"    "$@" ;;
+        lg|logs     |--logs)        stack_info "logs"       "$@" ;;
+        ps|process  |--process)     stack_ps                "$@" ;;
+        nt|net      |--net)         net_info                "$@" ;;
+        cg|config   |--config)      manage_config           "$@" ;;
+        tm|template |--template)    manage_template         "$@" ;;
+        sc|secret   |--secret)      secret_dispatch         "$@" ;;
+        fp          |--fix-perms)   stack_fix_perms         "$@" ;;
         *) _log FAIL "Unknown command: '${mgn}$cmd${rst}'"; show_help; exit 1 ;;
     esac
 }

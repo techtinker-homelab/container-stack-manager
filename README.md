@@ -4,18 +4,17 @@ A unified CLI tool for managing Docker or Podman Compose stacks on a single host
 
 ---
 
-**WARNING**: This project works but probably contains bugs. Please make sure you back up any container configs before you use this script at your own risk. Please see the [Disclaimer](##Disclaimer) below.
-
-```
+**WARNING**: This project works but probably contains bugs. Please make sure you back up any container configs before you use this script at your own risk. Please see the [Disclaimer](#disclaimer) below.
 
 ## Features
 
-- **Unified syntax**: Wraps standard `docker compose` / `podman compose` commands into short, memorable syntax (`csm up`, `csm down`, `csm logs`).
+- **Unified syntax**: Wraps standard `docker compose` / `podman compose` commands into short, memorable 2-letter commands (`csm cr`, `csm up`, `csm dn`), each with a matching `--long-form`.
 - **Auto Scope Detection**: Automatically detects whether a stack should run as Docker Swarm or local compose. Falls back to marker files (`.swarm` / `.local`) when needed.
-- **Standardized Structure**: Forces all container stacks into a single root directory (`/srv/stacks` by default) with isolated `.env` and `appdata/` directories.
-- **Automated Setup**: The installer detects your container runtime, creates directories, sets permissions, and symlinks convenience paths.
-- **Built-in Backups**: Easily snapshot a stack and its configuration to a centralized `.backups` directory.
-- **Shell Aliases**: Source helper functions (`cds`, `hostip`, `lanip`, `vpnip`) in your shell rc for quick access.
+- **Standardized Structure**: Forces all container stacks into a single root directory (`$HOME/stacks` for a user install, `/srv/stacks` for a system install) with isolated `.env` and `appdata/` directories.
+- **Automated Setup**: The installer detects your container runtime, creates directories, sets permissions, and symlinks convenience paths — see [INSTALL.md](INSTALL.md).
+- **Built-in Backups**: Easily snapshot a stack (or all stacks) and its configuration to a centralized `.backups` directory.
+- **Self-Update & Tier Migration**: Update in place (`csm -v u`) or move an existing install between user and system tiers (`csm --migrate <target>`) without reinstalling from scratch.
+- **Shell Aliases**: Source helper functions (`cds`, `iphost`, `iplan`, `ipvpn`, `genkey`, `wtup`) in your shell rc for quick access.
 
 ---
 
@@ -25,85 +24,17 @@ A unified CLI tool for managing Docker or Podman Compose stacks on a single host
 
 ---
 
-## Installation Guide
+## Installation
 
-**Prerequisites:** A Linux host (Debian, Ubuntu, Fedora, or Arch). You do not need a container runtime pre-installed; the installer can also handle this.
+Full step-by-step instructions, installer flags, updating, tier migration, and uninstalling are in **[INSTALL.md](INSTALL.md)**. Quick version:
 
-| Requirement | System install | User install |
-|---|---|---|
-| bash ≥ 4.2 | required | required |
-| sudo or root | not needed | required |
-
-Docker or Podman will be detected automatically, or you can choose which to install during setup.
-
-### Install modes
-
-| Mode | Flag | Stacks directory | Binary location | Requires sudo |
-|---|---|---|---|---|
-| User (default) | _(none)_ / `--user` | `$HOME/stacks` | `~/.local/bin/csm` | no |
-| System | `--system` | `/srv/stacks` | `/usr/local/bin/csm` | yes |
-
-### Step-by-step
-
-1. **Clone the repository:**
-   ```bash
-   mkdir -p ~/git
-   git clone https://gitlab.com/techtinker/container-stack-manager.git ~/git/container-stack-manager
-   cd ~/git/container-stack-manager
-   ```
-
-2. **Ensure the installer is executable:**
-   ```bash
-   chmod +x install-csm.sh
-   ```
-
-3. **(Optional) Customize the installation:**
-   You can change defaults before running the installer:
-   ```bash
-   export CSM_DIR=/opt/docker    # default: $HOME/stacks (user) or /srv/stacks (system)
-   export CSM_GID=987            # default: 2000 (system install only)
-   export CSM_UID=1005           # default: current user
-   ```
-
-4. **Run the installer:**
-
-   **User install** (default — installs to `$HOME/stacks`, no sudo required):
-   ```bash
-   ./install-csm.sh
-   ```
-
-   **System install** (installs to `/srv/stacks`, requires sudo):
-   ```bash
-   sudo ./install-csm.sh --system
-   ```
-
-   Use `-f` to skip confirmation prompts:
-   ```bash
-   ./install-csm.sh -f                # force user install
-   sudo ./install-csm.sh -f --system  # force system install
-   ```
-
-5. **The installer will:**
-   1. Detect or offer to install Podman, Docker Local, or Docker Swarm
-   2. Check / start the container service
-   3. _(System only)_ Create a runtime group (`docker` or `podman`) at GID 2000 (if absent) and add your user to it
-   4. Build the directory structure under `CSM_DIR`
-   5. Copy core files (`csm.sh`) and set permissions
-   6. _(System only)_ Create the `~/stacks` convenience symlink to `/srv/stacks`
-   7. Symlink `csm` into `/usr/local/bin` (system) or `~/.local/bin` (user)
-
-### Post-Installation
-
-- _(System install)_ **NOTE:** If you were added to the runtime group, **log out and log back in** so group membership takes effect before using `csm`.
-- _(User install)_ Ensure `~/.local/bin` is in your `PATH` (the installer will remind you):
-  ```bash
-  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc  # or ~/.zshrc
-  ```
-- Access your stacks at `~/stacks` (user install) or the `~/stacks` symlink (system install).
-- Customize your setup by editing `user.conf`:
-  ```bash
-  csm config edit
-  ```
+```bash
+git clone https://gitlab.com/techtinker/container-stack-manager.git ~/git/container-stack-manager
+cd ~/git/container-stack-manager
+chmod +x install-csm.sh
+./install-csm.sh              # user install: $HOME/stacks, no sudo
+# sudo ./install-csm.sh --system   # or, system install: /srv/stacks
+```
 
 ---
 
@@ -112,29 +43,37 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 ### Repository (Pre-install)
 ```
 ./<repo>/
-├── csm.sh              ← Main runtime script, symlinked to /usr/local/bin/csm
-├── install-csm.sh      ← One-shot installer (run once; sets up the environment)
-├── local.env           ← Example environment template
-├── local.yml           ← Example compose config file
-├── README.md           ← This file
-├── swarm.env           ← Example environment template
-└── swarm.yml           ← Example compose config file
+├── csm.sh          ← Main runtime script, symlinked to ~/.local/bin/csm (or /usr/local/bin/csm)
+├── install-csm.sh  ← One-shot installer (run once; sets up the environment)
+├── local.env       ← Environment template for local (non-swarm) stacks
+├── local.yml       ← Compose scaffold copied into every new local-scope stack
+├── swarm.env       ← Environment template for swarm stacks
+├── swarm.yml       ← Compose scaffold copied into every new swarm-scope stack
+├── VERSION         ← Current CSM version
+├── README.md       ← This file
+├── INSTALL.md      ← Full installation/update/migration/uninstall guide
+└── LICENSE         ← BSD 3-Clause License
 ```
+
+`local.yml`/`swarm.yml` aren't just references — `csm create` copies whichever
+one matches the target scope verbatim as the new stack's `compose.yml`
+(currently a minimal `traefik/whoami` example). Every new stack starts from
+that file, so review and edit it before deploying.
 
 ### Installed Environment (Post-install)
 By default (user install), CSM installs everything to `$HOME/stacks` directly. With `--system`, the root is `/srv/stacks` (accessible via `~/stacks` symlink).
 
 ```
 $HOME/stacks/  (user)  or  /srv/stacks/        (system)   ← CSM root directory (CSM_DIR)
-├── .backups/                    ← Automated stack backups
+├── .backups/                    ← Automated stack backups + csm.sh backups from updates
 │   └── <stack>/                 - Individual stack backups subfolder
-│       └── <stack>-YYYYMMDD_HHMMSS.tar.gz
+│       └── <stack>_YYYYMMDD_HHMMSS.tar.gz
 ├── .configs/                    ← Shared resources and tools
 │   ├── csm.sh                   ← Main CSM script
 │   ├── local.env                ← Environment variables for local scoped containers
-│   ├── local.yml                ← Compose template for local/Podman
+│   ├── local.yml                ← Compose scaffold for local/Podman stacks
 │   ├── swarm.env                ← Environment variables for swarm scoped containers
-│   ├── swarm.yml                ← Compose template for swarm scoped containers
+│   ├── swarm.yml                ← Compose scaffold for Docker Swarm stacks
 │   └── user.conf                ← User configuration values
 ├── .secrets/                    ← Secrets and environment variable templates
 │   └── <variable_name>.secret   ← Secret file per secret variable
@@ -154,43 +93,43 @@ $HOME/stacks/  (user)  or  /srv/stacks/        (system)   ← CSM root directory
 Once installed, the `csm` command is available system-wide.
 
 ### Create a new stack
-Creates the folder structure and skeleton files for a container stack
+Creates the folder structure and skeleton `compose.yml` for a container stack (scaffolded from `local.yml`/`swarm.yml` — see [File Layout](#file-layout) above):
 ```bash
-csm create my_stack
+csm cr my_stack       # or: csm create my_stack / csm -c my_stack / csm --create my_stack
 ```
 
 ### Edit the Compose file
-Opens the newly created `compose.yml` in your default `$EDITOR`.
+Opens the newly created `compose.yml` in your default `$EDITOR`:
 ```bash
-csm edit my_stack
+csm ed my_stack        # or: csm edit my_stack / csm -e my_stack / csm --edit my_stack
 ```
 
 ### Start the stack
 ```bash
-csm up my_stack
+csm up my_stack        # or: csm -u my_stack / csm --up my_stack   (up is already a bare word)
 ```
 
 ### List stacks
 ```bash
-csm ls                  # Lists all folders insice CSM_DIR and current state
+csm ls                  # Lists all folders inside CSM_DIR and current state
 ```
 
 ### Check status
 ```bash
 csm ps                  # Shows all containers across all stacks
-csm status my_stack     # Shows status for a specific stack
+csm ps my_stack         # Shows status for a specific stack
 ```
 
 ### View logs
 ```bash
-csm logs my_stack
+csm lg my_stack         # or: csm logs my_stack / csm -g my_stack / csm --logs my_stack
 ```
 
 ---
 
 ## Command Reference
 
-Run `csm --help` at any time to see the full list of commands.
+Run `csm --help` at any time to see the full, authoritative list of commands — the tables below mirror it. Every command accepts its 2-letter code, its bare long-form word, and its `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are the same command); short flags (where one exists) work too, but never combine with each other. A single bare letter with no dash (e.g. `c` instead of `-c`) is **not** recognized.
 
 ```
 csm <command> [<stack-name>] [options]
@@ -198,73 +137,67 @@ csm <command> [<stack-name>] [options]
 
 ### Stack Lifecycle
 
-| Command | Aliases | Description |
+| Command | Flags | Description |
 |---|---|---|
-| `create <stack>` | `c` | Scaffold a new stack directory + compose file |
-| `new <stack>` | `n` | Alias for `create` |
-| `edit <stack>` | `e` | Open `compose.yml` in `$EDITOR` |
-| `rename <old> <new>` | `r` | Rename a stack directory |
-| `remove <stack>` | `rm` | Stop and remove containers (prompts) |
-| `delete <stack>` | `dt` | Permanently delete stack + all data (prompts) |
-| `backup <stack>` | `bu` | Archive stack to `.backups/` as tar.gz |
-| `recreate <stack>` | `rc` | Delete and recreate stack from scratch (prompts) |
-| `purge [stack...]` | `xx` | Purge one or all stacks — **WARNING: FINAL** |
+| `cr <stack>` | `new`, `create`, `-c`, `--create` | Create a new stack directory + compose scaffold |
+| `ed <stack>` | `edit`, `-e`, `--edit` | Open `compose.yml` in `$EDITOR` |
+| `rn <old> <new>` | `rename`, `-r`, `--rename` | Rename a stack directory |
+| `rc <stack>` | `recreate`, `--recreate` | Delete and recreate stack from scratch (prompts) |
+| `bu [stack]` | `backup`, `--backup` | Archive stack to `.backups/` as tar.gz; omit stack to back up **ALL** stacks (prompts) |
+| `dt <stack>` | `delete`, `--delete` | Backup, remove containers, then permanently delete stack + data (prompts) |
+| `rm <stack>` | `remove`, `--remove` | Remove containers + volumes only (like `docker rm`) — leaves `appdata/` and compose files on disk untouched; **no backup, no prompt** |
+| `xx [stacks...]` | `purge`, `--purge` | Purge stacks + data (optionally nuke that stack's backups too); omit stacks to purge **ALL** (double confirms; never touches backups — delete those manually) |
 
 ### Stack Operations
 
-| Command | Aliases | Description |
+| Command | Flags | Description |
 |---|---|---|
-| `up <stack>` | `u` | Deploy stack (`compose up -d --remove-orphans`) |
-| `down <stack>` | `d`, `dn` | Stop and remove containers (`compose down`) |
-| `bounce <stack>` | `b` | Bring stack down then back up |
-| `start <stack>` | `st` | Start stopped containers |
-| `stop <stack>` | `sp` | Stop containers without removing |
-| `restart <stack>` | `rs` | Restart containers |
-| `update <stack>` | `ud` | Pull latest images then redeploy |
+| `up <stack>` | `-u`, `--up` | Deploy stack (`up -d --remove-orphans`) |
+| `dn <stack>` | `down`, `-d`, `--down` | Stop and remove containers (`down`) |
+| `bn <stack>` | `bounce`, `-b`, `--bounce` | Bring stack down then back up |
+| `st <stack>` | `start`, `--start` | Start stopped containers |
+| `sp <stack>` | `stop`, `--stop` | Stop containers without removing |
+| `rs <stack>` | `restart`, `--restart` | Restart containers |
+| `ud <stack>` | `update`, `--update` | Pull latest images then redeploy |
 
 ### Information
 
-| Command | Aliases | Description |
+| Command | Flags | Description |
 |---|---|---|
-| `ls` | `list`, `l` | List all stacks with running state and scope |
-| `ps` | | List all containers (formatted, colorized) |
-| `status <stack>` | `ps`, `s` | Show container/service status |
-| `verify <stack>` | `v` | Validate `compose.yml` syntax |
-| `inspect <stack>` | `i` | Inspect stack configuration |
-| `logs <stack> [n]` | `g` | Follow logs (default: last 50 lines) |
-| `net <action>` | | Network info: `host`, `inspect [name]`, `list` |
-| `template` | `t` | Template management (not yet implemented) |
+| `in <stack>` | `inspect`, `-i`, `--inspect` | Inspect + validate stack config |
+| `lg <stack> [n]` | `logs`, `-g`, `--logs` | Follow logs (default: last 50 lines) |
+| `ls [flags]` | `list`, `-l`, `--list` | List all stacks (default: no ports); add `p`/`ports` to show ports, `no-unmanaged` to skip unmanaged-project detection |
+| `ps [stack]` | `process`, `-p`, `--process` | Show container/service status; omit `<stack>` to list all, add `a`/`all` to include stopped ones |
+| `tm [action]` | `template`, `-t`, `--template` | Template management (**not yet implemented**) |
+| `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default) |
 
 ### Configuration
 
-| Command | Aliases | Description |
+| Command | Flags | Description |
 |---|---|---|
-| `config show` | `cfg show` | Print active config values |
-| `config edit` | `cfg edit` | Open `user.conf` in `$EDITOR` |
-| `config reload` | `cfg reload` | Re-source config files |
+| `cg [action]` | `config`, `--config` | `show` (default) displays active config, `edit` opens `user.conf` in `$EDITOR`, `reload` re-sources config files |
 
-### Secrets Management
+### Secrets
 
-| Command | Aliases | Description |
+| Command | Flags | Description |
 |---|---|---|
-| `secret <name>` |  | Create a Docker secret (swarm required) |
-| `secret create <name>` | new | Explicit form of create |
-| `secret ls` | list | List all Docker secrets |
-| `secret rm <name>` | remove | Remove a Docker secret and its backup file |
+| `sc [action]` | `secret`, `--secret` | `ls`/`list` all Docker secrets; `nw`/`new <name>` creates one; `rm`/`remove <name>` removes one + its backup file (all require Swarm active) |
 
-Secrets are stored in `CSM_DIR/.secrets/` as `<name>.secret` files with `600` permissions.
-When creating a secret, CSM will (in order of precedence):
+Secrets are stored in `CSM_DIR/.secrets/` as `<name>.secret` files with `600` permissions. When creating a secret, CSM will (in order of precedence):
 1. Use an existing `.secret` file if present
 2. Read from stdin if piped
 3. Prompt for input interactively (hidden)
 
+Docker exposes a created secret to a container as a file under `/run/secrets/<name>` — CSM doesn't merge secrets with `.env` values in any way, so if a compose service defines both an `.env` value and a secret for the same purpose (e.g. a database password), the application itself must be written to prefer the mounted secret file.
+
 ### Maintenance
 
-| Command | Aliases | Description |
+| Command | Flags | Description |
 |---|---|---|
-| `fix-perms [stack]` | `fp` | Repair permissions on `CSM_DIR` or a single stack |
+| `fp [stack]` | `--fix-perms` | Repair permissions on `CSM_DIR` or a single stack |
+| `mg <system\|user>` | `migrate`, `-m`, `--migrate` | Move this install between user (`$HOME/stacks`) and system (`/srv/stacks`) tiers via `install-csm.sh --migrate` — stops affected stacks first; sudo required for the system side. See [INSTALL.md](INSTALL.md#migrating-between-tiers). |
 
-Applies the correct permission model recursively:
+`fix-perms` applies the correct permission model recursively:
 
 | Path | Mode | Notes |
 |---|---|---|
@@ -283,31 +216,36 @@ Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-r
 
 | Flag | Description |
 |---|---|
-| `-h`, `--help` | Show help text |
-| `-v`, `--version` | Show version |
-| `-a`, `--aliases` | Print shell aliases to eval in your shell rc |
-| `--upgrade` | Re-run the installer to upgrade csm (requires sudo for system installs) |
+| `help`, `-h`, `--help` | Show help text |
+| `version`, `-v`, `--version` | Show version |
+| `-v u`, `--version update` | Re-run the installer to upgrade csm (sudo for system installs) — see [INSTALL.md](INSTALL.md#updating-csm) |
+| `aliases`, `-a`, `--aliases` | Print shell aliases to eval in your shell rc |
+| `--dry-run` | Show what would be done, for any command, without doing it |
+| `--force` | Skip confirmation prompts, for any command |
+| `--debug` | Show verbose step-by-step logging, for any command |
+
+**Notes:** Every command accepts its 2-letter code, bare long-form word, and `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are all the same command). Single-letter short flags (`-b -c -d -e -g -i -l -m -n -p -r -t -u`) work too, but never combine with each other (each command does one thing at a time). `-v`/`-h`/`-a` are unrelated pre-existing flags and keep their current meaning. `--dry-run`/`--force`/`--debug` remain `--long-form`-only (no bare word, so a stack literally named "force" or "debug" is never mistaken for the modifier). A single bare letter with no dash (e.g. `c` instead of `-c`) is still not recognized.
 
 ---
 
 ## Shell Aliases
 
-Some helpful shell aliases:
+Some helpful shell aliases/functions:
 
 | Alias | Description |
 |---|---|
-| `cds [stack]` | cd into CSM root directory or a stackname dir (`$CSM_DIR`) |
+| `cds [stack]` | cd into CSM root directory or a stack's dir (`$CSM_DIR`) |
 | `iphost` | Show host public IP |
 | `iplan <container>` | Show container IP via ipinfo.io |
 | `ipvpn <container>` | Show container IP + host IP side-by-side |
-| `genkey [number]` | Generates random value using "openssl rand -hex ## (32 is default) |
-| `wtup <container>` | Updates container using nicholas-fedor's Watchtower fork. |
+| `genkey [number]` | Generates a random value using `openssl rand -hex ##` (32 is default) |
+| `wtup <container>` | Updates a single container using nicholas-fedor's Watchtower fork |
 
 ```bash
 eval "$(csm --aliases)"
 ```
 
-  Suggestion: add the above line to your `.bashrc`/`.zshrc` or `.profile` so these aliases are loaded in each terminal session.
+Suggestion: add the above line to your `.bashrc`/`.zshrc` or `.profile` so these aliases are loaded in each terminal session.
 
 ---
 
@@ -330,35 +268,57 @@ Manually add `.swarm` or `.local` marker files to force a specific scope when ne
 Configuration values are loaded in this order (later sources override earlier):
 
 1. **Defaults** — Built-in default values
-2. **`user.conf`** — User configuration (created during install)
-3. **Environment variables** — `CSM_*` prefix takes highest precedence
+2. **`user.conf`** — User configuration (created during install, in `CSM_DIR/.configs/`)
+3. **An exported `CSM_*` environment variable** — wins over whatever `user.conf` has for that same key, for the current invocation only
 
-Edit with `csm config edit` or manually edit `CSM_DIR/.configs/user.conf`.
+In practice: once `user.conf` exists (it always does after install), it's the
+authoritative source for its keys unless you explicitly `export` an
+overriding value before running `csm`/`install-csm.sh`. `csm.sh` also loads a
+secondary, personal override file after the main one — `~/.config/csm/user.conf`
+— useful for tweaking a value on a shared/system install without touching the
+shared config (subject to the same env-var-wins rule above).
+
+Edit the primary file with `csm config edit`, or manually edit `CSM_DIR/.configs/user.conf`.
 
 ### Configuration Variables
 
 | Variable | Default Value | Description |
 |---|---|---|
 | `CSM_VERSION` | (set by installer) | CSM version |
+| `CSM_REPO_PATH` | git checkout dir, or `${CSM_CONFIGS}/.source` | Where `csm -v u`/self-update fetches/pulls from |
+| `CSM_SYSTEM_INSTALL` | `0` | `1` for a system install, `0` for user |
 | `CSM_RUNTIME` | (auto-detect) | `docker` or `podman` |
-| `CSM_DIR` | `/srv/stacks` | Base install directory |
 | `CSM_GID` | 2000 | GID for stack directory ownership |
 | `CSM_UID` | (current user) | UID for stack directory ownership |
+| `CSM_DIR` | `$HOME/stacks` (user) / `/srv/stacks` (system) | Base install directory |
 | `CSM_BACKUPS` | `${CSM_DIR}/.backups` | Backup archive location |
 | `CSM_CONFIGS` | `${CSM_DIR}/.configs` | Config files location |
 | `CSM_SECRETS` | `${CSM_DIR}/.secrets` | Secrets backup location |
 | `CSM_TEMPLATES` | `${CSM_DIR}/.templates` | Templates location |
 | `CSM_NET_EXTERNAL` | `external_edge` | Edge/ingress-facing network (created at install) |
 | `CSM_NET_INTERNAL` | `internal_only` | Internal-only network for swarm stacks (created at install) |
-| `CSM_NET_CIDR` | `172.20.0.0/16` | Network subnet |
-| `CSM_VOLUME_SCOPE` | `local` | Volume scope |
-| `CSM_VOLUME_LABEL` | `csm_volume` | Volume label |
-| `CSM_BACKUP_MAX_AGE` | 30 | Backup retention (days) |
+| `CSM_NET_CIDR` | `172.20.0.0/16` | Reserved for future use — not yet applied to network creation |
+| `CSM_VOLUME_LABEL` | `csm_volume` | Reserved for future use — not yet applied to volume creation |
+| `CSM_BACKUP_MAX_AGE` | 30 | Backup retention in days (`0` = keep forever) |
 | `CSM_BACKUP_COMPRESSION` | `zip` | Backup compression format |
-| `CSM_ENV_LOCAL` | `local.env` | Local environment file |
-| `CSM_ENV_SWARM` | `swarm.env` | Swarm environment file |
-| `CSM_YML_LOCAL` | `local.yml` | Local compose file |
-| `CSM_YML_SWARM` | `swarm.yml` | Swarm compose file |
+| `CSM_ENV_LOCAL` | `local.env` | Local environment template filename |
+| `CSM_ENV_SWARM` | `swarm.env` | Swarm environment template filename |
+| `CSM_YML_LOCAL` | `local.yml` | Local compose scaffold filename |
+| `CSM_YML_SWARM` | `swarm.yml` | Swarm compose scaffold filename |
+| `CSM_CONF_FILE` | `user.conf` | User config filename |
+| `CSM_TEMPLATE_SOURCE` | `gitlab` | Source for the (not yet implemented) templates feature: `gitlab`\|`codeberg`\|`github` |
+| `CSM_TEMPLATE_BRANCH` | `main` | Branch/ref for template fetches |
+| `CSM_TEMPLATE_REPO_NAME` | `csm_templates` | Template repository name |
+| `CSM_TEMPLATE_UPDATE_INTERVAL` | 7 | Reserved for future use — not yet applied |
+| `CSM_TEMPLATE_GITLAB_OWNER` | `techtinker` | GitLab owner/namespace for templates |
+| `CSM_TEMPLATE_CODEBERG_OWNER` | `techtinker` | Codeberg owner for templates |
+| `CSM_TEMPLATE_GITHUB_OWNER` | `techtinker-homelab` | GitHub owner for templates |
+| `CSM_CORE_SOURCE` | `gitlab` | Source for `csm.sh`/installer self-update: `gitlab`\|`codeberg`\|`github` |
+| `CSM_CORE_BRANCH` | `main` | Branch/ref for core self-update fetches |
+| `CSM_CORE_REPO_NAME` | `container-stack-manager` | Core repository name |
+| `CSM_CORE_GITLAB_OWNER` | `techtinker` | GitLab owner/namespace for core self-update |
+| `CSM_CORE_CODEBERG_OWNER` | `techtinker` | Codeberg owner for core self-update |
+| `CSM_CORE_GITHUB_OWNER` | `techtinker-homelab` | GitHub owner for core self-update |
 
 ---
 
