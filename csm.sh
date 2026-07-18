@@ -827,6 +827,20 @@ stack_edit() {
 }
 
 stack_backup() {
+    if [[ -z "${1:-}" ]]; then
+        if ! _confirm_yes "No stack specified. Back up ${mgn}ALL${ylw} stacks in ${csm_dir}?"; then
+            _log INFO "Cancelled."
+            return 0
+        fi
+        local d count=0
+        while IFS= read -r -d '' d; do
+            stack_backup "$(basename "$d")" || true
+            count=$((count + 1))
+        done < <(_list_stack_dirs "$csm_dir")
+        _log PASS "Backed up ${count} stack(s)."
+        return 0
+    fi
+
     local stack_name stack_dir ts backup_dir backup_file
     read -r stack_name stack_dir <<< "$(_stack_validate "${1:-}")"
     stack_name="${stack_name%/}"
@@ -1990,7 +2004,8 @@ ${bld}Stack Lifecycle:${rst}
     ed | -e | --edit        <stack>     Open compose.yml in \$EDITOR
     rn | -r | --rename      <old> <new> Rename a stack directory
     rc      | --recreate    <stack>     Delete and recreate stack from scratch (prompts)
-    bu      | --backup      <stack>     Archive stack to .backups/ as tar.gz
+    bu      | --backup      [stack]     Archive stack to .backups/ as tar.gz;
+                                            omit stack to back up ALL stacks
     dt      | --delete      <stack>     Backup, remove containers, delete stack + data
     rm      | --remove      <stack>     Remove containers + Docker volumes only (like
                                             'docker rm'); leaves appdata/ and compose
