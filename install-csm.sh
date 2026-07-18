@@ -341,6 +341,11 @@ _load_conf() {
             _log STEP "_load_conf: ignoring unknown config key in ${conf_file}: ${key}"
             continue
         fi
+        # An already-exported env var wins over the conf file value (Defaults < user.conf < env).
+        if declare -p "$key" 2>/dev/null | grep -q '^declare -x '; then
+            _log STEP "_load_conf: ${key} is set in the environment; keeping env value over ${conf_file}"
+            continue
+        fi
         if [[ "$value" =~ ^[[:space:]]*\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
             || [[ "$value" =~ ^[[:space:]]*\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
             value="${BASH_REMATCH[1]}"

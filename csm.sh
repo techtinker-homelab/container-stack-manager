@@ -428,6 +428,11 @@ _load_conf() {
             _csm_conf_drift=1
             continue
         fi
+        # An already-exported env var wins over the conf file value (Defaults < user.conf < env).
+        if declare -p "$key" 2>/dev/null | grep -q '^declare -x '; then
+            _log STEP "_load_conf: ${key} is set in the environment; keeping env value over ${conf_file}"
+            continue
+        fi
         # Strip one layer of surrounding quotes; never evaluate the value.
         if [[ "$value" =~ ^[[:space:]]*\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
             || [[ "$value" =~ ^[[:space:]]*\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
@@ -765,6 +770,8 @@ stack_create() {
         # Inject the dynamic network name into the static template
         sed -i.bak "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"
         rm -f "$stack_dir/compose.yml.bak"
+
+        _log INFO "compose.yml was scaffolded from the default ${target_scope}.yml template (currently a 'traefik/whoami' example) — review and edit ${ylw}$stack_dir/compose.yml${rst} before deploying."
     else
         _log WARN "Template not found: ${ylw}$temp_compose${rst}. Falling back to internal boilerplate."
         cat > "${stack_dir}/compose.yml" <<EOF
