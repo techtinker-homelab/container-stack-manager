@@ -29,7 +29,7 @@ A unified CLI tool for managing Docker or Podman Compose stacks on a single host
 
 **Prerequisites:** A Linux host (Debian, Ubuntu, Fedora, or Arch). You do not need a container runtime pre-installed; the installer can also handle this.
 
-| Requirement | System install | Local install (`-l`) |
+| Requirement | System install | User install |
 |---|---|---|
 | bash ≥ 4.2 | required | required |
 | sudo or root | not needed | required |
@@ -40,8 +40,8 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 
 | Mode | Flag | Stacks directory | Binary location | Requires sudo |
 |---|---|---|---|---|
-| Local (default) | _(none)_ | `$HOME/stacks` | `~/.local/bin/csm` | no |
-| System | `-s` / `--system` | `/srv/stacks` | `/usr/local/bin/csm` | yes |
+| User (default) | _(none)_ / `--user` | `$HOME/stacks` | `~/.local/bin/csm` | no |
+| System | `--system` | `/srv/stacks` | `/usr/local/bin/csm` | yes |
 
 ### Step-by-step
 
@@ -60,14 +60,14 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 3. **(Optional) Customize the installation:**
    You can change defaults before running the installer:
    ```bash
-   export CSM_DIR=/opt/docker    # default: /srv/stacks (system) or $HOME/stacks (local)
+   export CSM_DIR=/opt/docker    # default: $HOME/stacks (user) or /srv/stacks (system)
    export CSM_GID=987            # default: 2000 (system install only)
    export CSM_UID=1005           # default: current user
    ```
 
 4. **Run the installer:**
 
-   **Local install** (default — installs to `$HOME/stacks`, no sudo required):
+   **User install** (default — installs to `$HOME/stacks`, no sudo required):
    ```bash
    ./install-csm.sh
    ```
@@ -79,8 +79,8 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 
    Use `-f` to skip confirmation prompts:
    ```bash
-   ./install-csm.sh -f             # force local install
-   sudo ./install-csm.sh -fs       # force system install
+   ./install-csm.sh -f                # force user install
+   sudo ./install-csm.sh -f --system  # force system install
    ```
 
 5. **The installer will:**
@@ -90,16 +90,16 @@ Docker or Podman will be detected automatically, or you can choose which to inst
    4. Build the directory structure under `CSM_DIR`
    5. Copy core files (`csm.sh`) and set permissions
    6. _(System only)_ Create the `~/stacks` convenience symlink to `/srv/stacks`
-   7. Symlink `csm` into `/usr/local/bin` (system) or `~/.local/bin` (local)
+   7. Symlink `csm` into `/usr/local/bin` (system) or `~/.local/bin` (user)
 
 ### Post-Installation
 
 - _(System install)_ **NOTE:** If you were added to the runtime group, **log out and log back in** so group membership takes effect before using `csm`.
-- _(Local install)_ Ensure `~/.local/bin` is in your `PATH` (the installer will remind you):
+- _(User install)_ Ensure `~/.local/bin` is in your `PATH` (the installer will remind you):
   ```bash
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc  # or ~/.zshrc
   ```
-- Access your stacks at `~/stacks` (local install) or the `~/stacks` symlink (system install).
+- Access your stacks at `~/stacks` (user install) or the `~/stacks` symlink (system install).
 - Customize your setup by editing `user.conf`:
   ```bash
   csm config edit
@@ -122,10 +122,10 @@ Docker or Podman will be detected automatically, or you can choose which to inst
 ```
 
 ### Installed Environment (Post-install)
-By default (system install), CSM installs everything to `/srv/stacks` (accessible via `~/stacks` symlink). With `--local`, the root is `$HOME/stacks` directly.
+By default (user install), CSM installs everything to `$HOME/stacks` directly. With `--system`, the root is `/srv/stacks` (accessible via `~/stacks` symlink).
 
 ```
-/srv/stacks/        (system)  or  $HOME/stacks/  (local)   ← CSM root directory (CSM_DIR)
+$HOME/stacks/  (user)  or  /srv/stacks/        (system)   ← CSM root directory (CSM_DIR)
 ├── .backups/                    ← Automated stack backups
 │   └── <stack>/                 - Individual stack backups subfolder
 │       └── <stack>-YYYYMMDD_HHMMSS.tar.gz

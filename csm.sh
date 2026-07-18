@@ -493,7 +493,9 @@ _apply_standard_perms() {
 # True for a system install (/srv/stacks-style, shared via setgid).
 _is_system_install() {
     local _is_system="${CSM_SYSTEM_INSTALL:-0}"
-    if [[ "$_is_system" != 1 ]] && [[ "$csm_dir" == /srv/* || "$csm_dir" == /opt/* || "$csm_dir" == /usr/* ]]; then
+    local _resolved
+    _resolved="$(readlink -f "$csm_dir" 2>/dev/null || echo "$csm_dir")"
+    if [[ "$_is_system" != 1 ]] && [[ "$_resolved" == /srv/* || "$_resolved" == /opt/* || "$_resolved" == /usr/* ]]; then
         _is_system=1
     fi
     [[ "$_is_system" == 1 ]]
@@ -508,7 +510,7 @@ _ensure_perms() {
         return 1
     fi
 
-    # Local installs don't use setgid — only system installs need the setgid 2770 scheme.
+    # User installs don't use setgid — only system installs need the setgid 2770 scheme.
     local expected_mode="770"
     _is_system_install && expected_mode="2770"
 
@@ -1949,16 +1951,16 @@ csm_update() {
 }
 
 # =============================================================================
-# MIGRATE (switch between local and system install)
+# MIGRATE (switch between user and system install)
 # =============================================================================
 
-# Re-execs install-csm.sh --migrate. Reachable as `csm mg|-m|--migrate <system|local|s|l>`.
+# Re-execs install-csm.sh --migrate. Reachable as `csm mg|-m|--migrate <system|user|s|u>`.
 csm_migrate() {
     local target="${1:-}" flag=""
     case "$target" in
-        s|sys|system)  flag="-s" ;;
-        l|loc|local)   flag="-l" ;;
-        *) _log EXIT "migrate requires a target: system (-s) or local (-l)" ;;
+        s|sys|system)  flag="system" ;;
+        u|usr|user)    flag="user" ;;
+        *) _log EXIT "migrate requires a target: system or user" ;;
     esac
 
     local repo_path="${CSM_REPO_PATH:-}"
@@ -1981,7 +1983,7 @@ csm_migrate() {
     fi
 
     # Run under sudo whenever system is involved on either end.
-    if _is_system_install || [[ "$flag" == "-s" ]]; then
+    if _is_system_install || [[ "$flag" == "system" ]]; then
         exec sudo bash "$installer" --migrate "$flag"
     else
         exec bash "$installer" --migrate "$flag"
@@ -2055,7 +2057,7 @@ ${bld}Maintenance:${rst}
                                             Skips: appdata/ (container-owned), certs/ and
                                             .secrets/ (set to 700/600). Run with sudo to
                                             also fix ownership (uid:gid).
-    mg | -m | --migrate  <system|local> Move this install between local (loc) (\$HOME/stacks)
+    mg | -m | --migrate  <system|user>  Move this install between user (usr) (\$HOME/stacks)
                                             and system (sys) (/srv/stacks) tiers, via
                                             install-csm.sh --migrate (stops affected
                                             stacks first; sudo required for system side).
