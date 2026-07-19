@@ -1505,6 +1505,14 @@ _remove_csm() {
 # MIGRATE (switch between user and system install)
 # =============================================================================
 
+# True if a stack has any running local containers or is a deployed swarm stack.
+_stack_has_running_containers() {
+    local stack="$1"
+    [[ -n "$($csm_runtime ps --filter "label=com.docker.compose.project=${stack}" --filter status=running --quiet 2>/dev/null)" ]] && return 0
+    [[ "$csm_runtime" == "docker" ]] && docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qxF "$stack" && return 0
+    return 1
+}
+
 # Moves CSM_DIR between user ($HOME/stacks) and system (/srv/stacks), stopping stacks first.
 # Requires system_mode_forced to be set (main() enforces system|user alongside --migrate).
 _migrate_csm() {
@@ -1592,9 +1600,17 @@ _migrate_csm() {
     for _stack in "${stacks[@]}"; do
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would stop stack: ${_stack}"
+        elif ! _stack_has_running_containers "$_stack"; then
+            _log STEP "Stack '${_stack}' is not running; nothing to stop."
         else
             _log STEP "Stopping stack: ${_stack}"
-            "${old_csm_configs}/${CSM_CORE_FILE}" --down "${_stack}" || _log WARN "Failed to stop stack '${_stack}'; continuing."
+            if ! "${old_csm_configs}/${CSM_CORE_FILE}" --down "${_stack}"; then
+                if [[ "$forced_mode" == 1 ]]; then
+                    _log WARN "Failed to stop stack '${_stack}'; continuing because --force was given."
+                else
+                    _log EXIT "Failed to stop stack '${_stack}'. Refusing to migrate while it may still be running (re-run with --force to migrate anyway, or verify/stop it manually first)."
+                fi
+            fi
         fi
     done
 
