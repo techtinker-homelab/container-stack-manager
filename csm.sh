@@ -242,6 +242,26 @@ clean_ports() {
         tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//' || true
 }
 
+# Lazy cached, non-fatal check for whether "$csm_cmd compose" actually works.
+_detect_compose_plugin() {
+    if [[ -v _compose_checked ]]; then
+        return "${_compose_ok:-1}"
+    fi
+
+    if "$csm_cmd" compose version >/dev/null 2>&1; then
+        declare -g _compose_checked=1 _compose_ok=0
+    else
+        declare -g _compose_checked=1 _compose_ok=1
+    fi
+    return "$_compose_ok"
+}
+
+# Fatal wrapper for call sites that have no fallback without compose.
+_require_compose_plugin() {
+    _detect_compose_plugin && return 0
+    _log EXIT "'${csm_cmd} compose' is not available (the compose plugin may be missing). Install ${csm_cmd} compose plugin, or set CSM_RUNTIME to a working runtime in user.conf."
+}
+
 _detect_runtime() {
     [[ -v csm_cmd && -n "$csm_cmd" ]] && return 0
 
@@ -998,6 +1018,7 @@ stack_ops() {
     file="$(_require_compose "$stack_name")"
     _detect_scope "$stack_name"
     stack_dir="$(_get_stack_dir "$stack_name")"
+    [[ "$scope" == "local" ]] && _require_compose_plugin
 
     case "$action" in
         start|up)
@@ -1319,15 +1340,21 @@ stack_info() {
         inspect)
             file="$(_require_compose "$stack_name")"
             _detect_scope "$stack_name"
-            # Print the resolved compose config, then validate it.
-            "$csm_cmd" compose -f "$file" config
             case "$scope" in
-                local) _compose_config "$file" ;;
+                local)
+                    _require_compose_plugin
+                    # Print the resolved compose config, then validate it.
+                    "$csm_cmd" compose -f "$file" config
+                    _compose_config "$file"
+                    ;;
                 swarm)
                     if _get_swarm_stacks | grep -qw "$stack_name"; then
                         _log PASS "Stack '${cyn}$stack_name${rst}' is deployed (config validated during deployment)."
-                    else
+                    elif _detect_compose_plugin; then
+                        "$csm_cmd" compose -f "$file" config
                         _compose_config "$file"
+                    else
+                        _log WARN "Stack '${cyn}$stack_name${rst}' is not deployed and the compose plugin isn't available to validate it locally. Deploy it with '${ylw}csm up $stack_name${rst}' to validate via 'docker stack deploy' (Swarm doesn't need the compose plugin), or install the compose plugin to check it beforehand."
                     fi
                     ;;
             esac
@@ -1342,7 +1369,7 @@ stack_info() {
                 _detect_scope "$stack_name"
             fi
             case "$scope" in
-                local) "$csm_cmd" compose -f "$file" logs -f --tail="$lines" ;;
+                local) _require_compose_plugin; "$csm_cmd" compose -f "$file" logs -f --tail="$lines" ;;
                 swarm)
                     # Check if stack_name is a valid service name
                     if docker service inspect "$stack_name" >/dev/null 2>&1; then
@@ -1616,6 +1643,7 @@ stack_ps() {
         _detect_scope "$stack_name"
         case "$scope" in
             local)
+                _require_compose_plugin
                 local file="$(_require_compose "$stack_name")"
                 local ps_flags=()
                 [[ "$show_all" == true ]] && ps_flags=(--all)
