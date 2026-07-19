@@ -2054,7 +2054,7 @@ ${bld}Configuration:${rst}
                       [ reload ]                    Reload current config variables
 
 ${bld}Secrets:${rst}
- sc | secret         | --secret       [action]  Create a Docker secret (swarm required)
+ sc | secret    | -s | --secret       [action]  Create a Docker secret (swarm required)
                       [ ls | list ]                 List all Docker secrets
                       [ nw | new ] <name>           Explicitly create a Docker secret
                       [ rm | remove ] <name>        Remove a Docker secret and its backup file
@@ -2070,18 +2070,18 @@ ${bld}Maintenance:${rst}
                                                     stacks first; sudo required for system side).
 
 ${bld}Options:${rst}
+ db                  | --debug                  Show verbose step-by-step logging, for any command
+ dr                  | --dry-run                Show what would be done, for any command, without doing it
+ fc                  | --force                  Skip confirmation prompts, for any command
  al | aliases   | -a | --aliases                Print shell aliases to eval in your shell rc
  hp | help      | -h | --help                   Show this help
  vn | version   | -v | --version                Show version
                       [ u | update ]            Re-run the installer to upgrade csm (sudo for system installs)
- dr                  | --dry-run                Show what would be done, for any command, without doing it
- fc                  | --force                  Skip confirmation prompts, for any command
- db                  | --debug                  Show verbose step-by-step logging, for any command
 
 ${bld}Notes:${rst}
     Every command accepts its 2-letter code, bare long-form word, and --long-form
         interchangeably (e.g. cr, create, and --create are all the same command).
-    Single-letter short flags (-b -c -d -e -g -i -l -m -n -p -r -t -u)
+    Single-letter short flags (-a -b -c -d -e -g -h -i -l -m -n -p -r -s -t -u -v)
         are exactly equivalent too, but never combine with each other
         (each command does one thing at a time).
     System flags --dry-run/--force/--debug remain --long-form only (no bare word,
@@ -2117,7 +2117,7 @@ main() {
     if [[ -z "$cmd" ]]; then show_help; exit 0; fi
 
     # Normalize single-dash short flags to their canonical 2-letter bare word.
-    if [[ "$cmd" =~ ^-[abcdeghilmnprtuv]+$ ]]; then
+    if [[ "$cmd" =~ ^-[abcdeghilmnprstuv]+$ ]]; then
         local _opt _resolved=""
         local OPTIND=1
         while getopts "abcdeghilmnprtuv" _opt "$cmd"; do
@@ -2138,6 +2138,7 @@ main() {
                 n) _resolved="nt" ;;
                 p) _resolved="ps" ;;
                 r) _resolved="rn" ;;
+                s) _resolved="sc" ;;
                 t) _resolved="tm" ;;
                 u) _resolved="up" ;;
                 v) _resolved="vn" ;;

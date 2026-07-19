@@ -1893,6 +1893,14 @@ main() {
         if [[ ! -d "$LOCKDIR" || ! -w "$LOCKDIR" ]]; then
             mkdir -p "${user_home}/.cache" 2>/dev/null || true
             LOCKFILE="${user_home}/.cache/csm-install.lock"
+        # Also fall back if a pre-existing lock file isn't writable by this invocation
+        # (e.g. a root-owned artifact from an earlier privileged run) — but this one
+        # needs a manual cleanup nudge, since it'll keep piling up otherwise.
+        elif [[ -e "$LOCKFILE" && ! -w "$LOCKFILE" ]]; then
+            _log WARN "Lock file ${ylw}${LOCKFILE}${rst} exists but isn't writable. Creating a user-owned lock instead."
+            _log INFO "Remove the stale one with elevated privileges: ${ylw}sudo rm ${LOCKFILE}${rst}"
+            mkdir -p "${user_home}/.cache" 2>/dev/null || true
+            LOCKFILE="${user_home}/.cache/csm-install.lock"
         fi
         # Refuse symlinks and open in append mode: never truncate an attacker-planted target.
         if [[ -L "$LOCKFILE" ]]; then
