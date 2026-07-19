@@ -142,7 +142,7 @@ _get_mode() {
     file="${1:-}"
     case $os_type in
         Darwin|*BSD)  stat -f '%p' "$file" 2>/dev/null ;;
-        Linux)        stat -c '%a' "$file" 2>/dev/null ;;
+        Linux)        stat -L -c '%a' "$file" 2>/dev/null ;;
     esac
 }
 

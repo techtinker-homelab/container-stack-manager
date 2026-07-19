@@ -776,7 +776,7 @@ _get_group() {
 
 _get_perms() {
     local file="${1:-}"
-    stat -c '%A' "$file" 2>/dev/null || stat -f '%Sp' "$file"
+    stat -L -c '%A' "$file" 2>/dev/null || stat -f '%Sp' "$file"
 }
 
 # =============================================================================
@@ -1753,14 +1753,12 @@ _update_csm() {
         ln -snf "${csm_dir}" "$csm_link"
     fi
 
-    # Update CSM_VERSION in user.conf ONLY if script was replaced
-    if [[ "$did_update" == true ]] && [[ -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then
-        if grep -q "^CSM_VERSION=" "${csm_configs}/${CSM_CONF_FILE}" 2>/dev/null; then
-            _log STEP "Updating CSM_VERSION in ${CSM_CONF_FILE}"
-            local sed_priv=""
-            [[ "${system_mode:-0}" == 1 ]] && sed_priv="$var_sudo"
-            $sed_priv sed -i "s/^CSM_VERSION=.*/CSM_VERSION=\"${installer_version}\"/" "${csm_configs}/${CSM_CONF_FILE}"
+    # Bump CSM_VERSION only if csm.sh was actually replaced, then persist config.
+    if [[ -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then
+        if [[ "$did_update" == true ]]; then
+            CSM_VERSION="$installer_version"
         fi
+        _write_conf "${csm_configs}/${CSM_CONF_FILE}"
     fi
 
     if [[ "$has_existing_csm" == true ]]; then
@@ -1909,9 +1907,7 @@ main() {
         if [[ ! -d "$LOCKDIR" || ! -w "$LOCKDIR" ]]; then
             mkdir -p "${user_home}/.cache" 2>/dev/null || true
             LOCKFILE="${user_home}/.cache/csm-install.lock"
-        # Also fall back if a pre-existing lock file isn't writable by this invocation
-        # (e.g. a root-owned artifact from an earlier privileged run) — but this one
-        # needs a manual cleanup nudge, since it'll keep piling up otherwise.
+        # Also fall back, with a warning, if an existing lock file isn't writable.
         elif [[ -e "$LOCKFILE" && ! -w "$LOCKFILE" ]]; then
             _log WARN "Lock file ${ylw}${LOCKFILE}${rst} exists but isn't writable. Creating a user-owned lock instead."
             _log INFO "Remove the stale one with elevated privileges: ${ylw}sudo rm ${LOCKFILE}${rst}"
