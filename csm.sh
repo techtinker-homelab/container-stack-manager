@@ -333,7 +333,11 @@ _has_swarm_ingress() {
 # Lightweight identity initialization (gid/uid etc.)
 _ensure_identity() {
     if [[ ! -v csm_gid || -z "$csm_gid" ]]; then
-        declare -g csm_gid="${CSM_GID:-$(_get_gid "${csm_cmd:-docker}")}"
+        if _is_system_install; then
+            declare -g csm_gid="${CSM_GID:-$(_get_gid "${csm_cmd:-docker}")}"
+        else
+            declare -g csm_gid="$(id -g)"
+        fi
     fi
     if [[ ! -v csm_uid || -z "$csm_uid" ]]; then
         declare -g csm_uid="${CSM_UID:-$(_get_uid)}"
