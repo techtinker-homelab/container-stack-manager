@@ -540,8 +540,14 @@ _ensure_perms() {
     fi
 
     # User installs don't use setgid — only system installs need the setgid 2770 scheme.
+    # A user install that started life as a system install (migrated) may still carry
+    # the setgid bit; that's harmless there, so 2770 is accepted alongside 770.
     local expected_mode="770"
-    _is_system_install && expected_mode="2770"
+    local -a acceptable_modes=("770" "2770")
+    if _is_system_install; then
+        expected_mode="2770"
+        acceptable_modes=("2770")
+    fi
 
     local mode
     mode="$(_get_mode "$target")"
@@ -551,10 +557,13 @@ _ensure_perms() {
         return 1
     fi
 
-    if [[ "$mode" == "$expected_mode" ]]; then
-        _log STEP "_ensure_perms: permissions already correct"
-        return 0
-    fi
+    local _m
+    for _m in "${acceptable_modes[@]}"; do
+        if [[ "$mode" == "$_m" ]]; then
+            _log STEP "_ensure_perms: permissions already correct"
+            return 0
+        fi
+    done
 
     _log WARN "Directory ${ylw}$target${rst} has mode ${ylw}$mode${rst} (expected ${expected_mode})."
 
