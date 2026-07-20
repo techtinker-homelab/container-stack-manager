@@ -1879,6 +1879,77 @@ manage_template() {
 }
 
 # =============================================================================
+# SYSTEM INFO (public)
+# =============================================================================
+
+show_info() {
+    _setup_variables
+    _ensure_csm_state
+
+    local tier="user"
+    _is_system_install && tier="system"
+
+    local runtime_label="Docker version"
+    [[ "$csm_cmd" == "podman" ]] && runtime_label="Podman version"
+
+    local runtime_version
+    runtime_version="$("$csm_cmd" --version 2>/dev/null | head -1 | sed -E 's/^[A-Za-z]+ version //')"
+    runtime_version="${runtime_version:-unavailable}"
+
+    local daemon_note=""
+    "$csm_cmd" info >/dev/null 2>&1 || daemon_note=" (daemon unreachable)"
+
+    local compose_version="not available"
+    if _detect_compose_plugin; then
+        compose_version="$("$csm_cmd" compose version --short 2>/dev/null)"
+        [[ -z "$compose_version" ]] && compose_version="$("$csm_cmd" compose version 2>/dev/null | head -1)"
+        compose_version="${compose_version:-unknown}"
+    fi
+
+    local swarm_line
+    if [[ "$csm_cmd" == "podman" ]]; then
+        swarm_line="not supported (podman)"
+    elif [[ "${swarm_active:-false}" == "true" ]]; then
+        swarm_line="active"
+    else
+        swarm_line="inactive (stacks default to local scope)"
+    fi
+
+    local net_ext_status="missing" net_int_status="missing"
+    "$csm_cmd" network inspect "$csm_net_external" >/dev/null 2>&1 && net_ext_status="ok"
+    "$csm_cmd" network inspect "$csm_net_internal" >/dev/null 2>&1 && net_int_status="ok"
+
+    local stack_count=0 _d
+    while IFS= read -r -d '' _d; do
+        stack_count=$((stack_count + 1))
+    done < <(_list_stack_dirs "$csm_dir" 2>/dev/null)
+
+    echo "${bld}Container Stack Manager${rst}"
+    printf "  %-20s%s\n" "CSM version:" "${csm_version}"
+    printf "  %-20s%s  (%s)\n" "Install tier:" "$tier" "$csm_dir"
+    echo
+    echo "${bld}Container Runtime${rst}"
+    printf "  %-20s%s%s\n" "Runtime:" "$csm_cmd" "$daemon_note"
+    printf "  %-20s%s\n" "${runtime_label}:" "$runtime_version"
+    printf "  %-20s%s\n" "Compose version:" "$compose_version"
+    printf "  %-20s%s\n" "Swarm:" "$swarm_line"
+    echo
+    echo "${bld}Networks${rst}"
+    printf "  %-20s%s\n" "${csm_net_external}:" "$net_ext_status"
+    printf "  %-20s%s\n" "${csm_net_internal}:" "$net_int_status"
+    echo
+    echo "${bld}Host${rst}"
+    printf "  %-20s%s\n" "OS:" "$os_type"
+    printf "  %-20s%s\n" "Running as:" "${csm_owner} (uid ${csm_uid}, gid ${csm_gid})"
+    echo
+    echo "${bld}Stacks${rst}"
+    printf "  %-20s%s  (see 'csm ls' for status)\n" "Configured:" "$stack_count"
+    echo
+    echo "${bld}Updates${rst}"
+    printf "  %-20s%s\n" "Source:" "${CSM_CORE_SOURCE:-gitlab}"
+}
+
+# =============================================================================
 # SHELL ALIAS GENERATOR
 # =============================================================================
 
@@ -2118,6 +2189,7 @@ ${bld}Options:${rst}
  hp | help      | -h | --help                   Show this help
  vn | version   | -v | --version                Show version
                       [ u | update ]            Re-run the installer to upgrade csm (sudo for system installs)
+      info           | --info                   Show CSM, runtime, and environment diagnostic info
 
 ${bld}Notes:${rst}
     Every command accepts its 2-letter code, bare long-form word, and --long-form
@@ -2190,10 +2262,11 @@ main() {
     fi
 
     case "$cmd" in
-        al|aliases|--aliases)    _print_aliases; exit 0 ;;
-        hp|*help|"")              show_help; exit 0 ;;
-        mg|migrate|--migrate)    csm_migrate "${2:-}"; exit 0 ;;
-        vn|version|--version)
+        al| aliases     |--aliases  )   _print_aliases; exit 0 ;;
+        hp| *help       |"")            show_help; exit 0 ;;
+            info        |--info     )   show_info; exit 0 ;;
+        mg| migrate     |--migrate  )   csm_migrate "${2:-}"; exit 0 ;;
+        vn| version     |--version  )
             case "${2:-}" in
                 u | update) csm_update ;;
                 *)          echo "Container Stack Manager v-${mgn}${csm_version}${rst}" ;;
@@ -2206,30 +2279,30 @@ main() {
     shift || true
 
     case "$cmd" in
-        cr|create|new|--create)     stack_create            "$@" ;;
-        ed|edit     |--edit)        stack_edit              "$@" ;;
-        rn|rename   |--rename)      stack_rename            "$@" ;;
-        bu|backup   |--backup)      stack_backup            "$@" ;;
-        ls|list     |--list)        stack_list              "$@" ;;
-        rc|recreate |--recreate)    stack_recreate          "$@" ;;
-        dt|delete   |--delete)      stack_delete            "$@" ;;
-        rm|remove   |--remove)      stack_ops "remove"      "$@" ;;
-        xx|purge    |--purge)       stack_purge             "$@" ;;
-        bn|bounce   |--bounce)      stack_ops "bounce"      "$@" ;;
-        up          |--up)          stack_ops "up"          "$@" ;;
-        dn|down     |--down)        stack_ops "down"        "$@" ;;
-        rs|restart  |--restart)     stack_ops "restart"     "$@" ;;
-        sp|stop     |--stop)        stack_ops "stop"        "$@" ;;
-        st|start    |--start)       stack_ops "start"       "$@" ;;
-        ud|update   |--update)      stack_ops "update"      "$@" ;;
-        in|inspect  |--inspect)     stack_info "inspect"    "$@" ;;
-        lg|logs     |--logs)        stack_info "logs"       "$@" ;;
-        ps|process  |--process)     stack_ps                "$@" ;;
-        nt|net      |--net)         net_info                "$@" ;;
-        cg|config   |--config)      manage_config           "$@" ;;
-        tm|template |--template)    manage_template         "$@" ;;
-        sc|secret   |--secret)      secret_dispatch         "$@" ;;
-        fp          |--fix-perms)   stack_fix_perms         "$@" ;;
+        cr| create|new  |--create)      stack_create            "$@" ;;
+        ed| edit        |--edit)        stack_edit              "$@" ;;
+        rn| rename      |--rename)      stack_rename            "$@" ;;
+        bu| backup      |--backup)      stack_backup            "$@" ;;
+        ls| list        |--list)        stack_list              "$@" ;;
+        rc| recreate    |--recreate)    stack_recreate          "$@" ;;
+        dt| delete      |--delete)      stack_delete            "$@" ;;
+        rm| remove      |--remove)      stack_ops "remove"      "$@" ;;
+        xx| purge       |--purge)       stack_purge             "$@" ;;
+        bn| bounce      |--bounce)      stack_ops "bounce"      "$@" ;;
+        up              |--up)          stack_ops "up"          "$@" ;;
+        dn| down        |--down)        stack_ops "down"        "$@" ;;
+        rs| restart     |--restart)     stack_ops "restart"     "$@" ;;
+        sp| stop        |--stop)        stack_ops "stop"        "$@" ;;
+        st| start       |--start)       stack_ops "start"       "$@" ;;
+        ud| update      |--update)      stack_ops "update"      "$@" ;;
+        in| inspect     |--inspect)     stack_info "inspect"    "$@" ;;
+        lg| logs        |--logs)        stack_info "logs"       "$@" ;;
+        ps| process     |--process)     stack_ps                "$@" ;;
+        nt| net         |--net)         net_info                "$@" ;;
+        cg| config      |--config)      manage_config           "$@" ;;
+        tm| template    |--template)    manage_template         "$@" ;;
+        sc| secret      |--secret)      secret_dispatch         "$@" ;;
+        fp              |--fix-perms)   stack_fix_perms         "$@" ;;
         *) _log FAIL "Unknown command: '${mgn}$cmd${rst}'"; show_help; exit 1 ;;
     esac
 }

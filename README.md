@@ -220,6 +220,7 @@ Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-r
 | `version`, `-v`, `--version` | Show version |
 | `-v u`, `--version update` | Re-run the installer to upgrade csm (sudo for system installs) — see [INSTALL.md](INSTALL.md#updating-csm) |
 | `aliases`, `-a`, `--aliases` | Print shell aliases to eval in your shell rc |
+| `info`, `--info` | Show CSM, runtime, and environment diagnostic info (versions, install tier, Swarm state, networks, host) |
 | `--dry-run` | Show what would be done, for any command, without doing it |
 | `--force` | Skip confirmation prompts, for any command |
 | `--debug` | Show verbose step-by-step logging, for any command |
