@@ -1722,7 +1722,7 @@ stack_ps() {
             [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
             _tasks_by_stack["$stk"]+="${task}"$'\t'"${rest}"$'\n'
         done < <(docker service ps $sids --filter "desired-state=running" --no-trunc \
-                    --format '{{.Name}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}{{"\t"}}{{.CurrentState}}' \
+                    --format '{{.Node}}{{"\t"}}{{.Name}}{{"\t"}}{{.DesiredState}}{{"\t"}}{{.CurrentState}}' \
                     2>/dev/null)
 
         if [[ ${#_tasks_by_stack[@]} -eq 0 ]]; then
