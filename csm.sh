@@ -1185,9 +1185,10 @@ secret_dispatch() {
     shift || true
 
     case "$action" in
-        ls|list|--list)         secret_list   "$@" ;;
-        rm|remove|--remove)     secret_remove "$@" ;;
-        nw|new|create|--create) secret_create "$@" ;;
+        -c|--create)    secret_create "$@" ;;
+        -n|--new)       secret_create "$@" ;;
+        -l|--list)      secret_list   "$@" ;;
+        -r|--remove)    secret_remove "$@" ;;
         *) _log EXIT "Unknown secret action: '${mgn}$action${rst}' (options: create/new, ls (list), rm (remove))" ;;
     esac
 }
@@ -1455,6 +1456,11 @@ _format_tabular_data() {
             s/\b(running)\b/${grn}&${rst}/g         # Color 'running' Green
             s/\b(stopped)\b/${ylw}&${rst}/g         # Color 'stopped' Yellow
             s/\b(Exited)\b/${ylw}&${rst}/g          # Color 'Exited' Yellow
+            s/\b(Starting)\b/${cyn}&${rst}/g        # Color 'Starting' Cyan (Swarm task state)
+            s/\b(Ready)\b/${blu}&${rst}/g           # Color 'Ready' Blue (Swarm task state)
+            s/\b(Running)\b/${grn}&${rst}/g         # Color 'Running' Green (Swarm task state)
+            s/\b(Shutdown)\b/${mgn}&${rst}/g        # Color 'Shutdown' Magenta (Swarm task state)
+            s/\b(Failed)\b/${red}&${rst}/g          # Color 'Failed' Red (Swarm task state)
             s/^(local)(\s|$)/${blu}&/g              # Color local scope Blue
             s/^(swarm)(\s|$)/${cyn}&/g              # Color swarm scope Cyan
             s/\b(unhealthy)\b/${red}&${rst}/g       # Color 'unhealthy' Red FIRST
@@ -1636,18 +1642,20 @@ stack_list() {
 
 stack_ps() {
     local show_all=false
+    local show_stacks=false
     local stack_name=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -a|a|--all) show_all=true ;;
+            -a|--all)    show_all=true ;;
+            -s|--stacks) show_stacks=true ;;
             "")         ;;
             *)          [[ -z "$stack_name" ]] && stack_name="$1" ;;
         esac
         shift
     done
 
-    _log STEP "stack_ps: listing containers${stack_name:+ for $stack_name}${show_all:+ (all)}"
+    _log STEP "stack_ps: listing containers${stack_name:+ for $stack_name}${show_all:+ (all)}${show_stacks:+ (grouped by stack)}"
 
     _ensure_csm_state   # ensure csm_cmd, swarm_active etc. are populated
 
@@ -1682,7 +1690,59 @@ stack_ps() {
         return
     fi
 
-    # All containers
+    if [[ "$show_stacks" == true ]]; then
+        # Segmented per-stack Swarm breakdown — running tasks only.
+        if [[ "${swarm_active:-false}" != "true" ]]; then
+            _log INFO "Swarm is not active; nothing to segment. Use 'csm ps' for the flat container list."
+            return
+        fi
+
+        local sids
+        sids="$(docker service ls -q 2>/dev/null)"
+        if [[ -z "$sids" ]]; then
+            _log INFO "No Swarm services found."
+            return
+        fi
+
+        # shellcheck disable=SC2086  # word-splitting the id list is intended
+        local svc stk task rest
+        declare -A _stack_of_svc=() _tasks_by_stack=()
+
+        # service full-name -> stack namespace (one inspect call for all)
+        while IFS=$'\t' read -r svc stk; do
+            [[ -n "$svc" ]] && _stack_of_svc["$svc"]="$stk"
+        done < <(docker service inspect \
+                    --format '{{.Spec.Name}}{{"\t"}}{{index .Spec.Labels "com.docker.stack.namespace"}}' \
+                    $sids 2>/dev/null)
+
+        while IFS=$'\t' read -r task rest; do
+            [[ -n "$task" ]] || continue
+            svc="${task%.*}"                               # drop .slot/.nodeid
+            stk="${_stack_of_svc[$svc]:-}"
+            [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
+            _tasks_by_stack["$stk"]+="${task}"$'\t'"${rest}"$'\n'
+        done < <(docker service ps $sids --filter "desired-state=running" --no-trunc \
+                    --format '{{.Name}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}{{"\t"}}{{.CurrentState}}' \
+                    2>/dev/null)
+
+        if [[ ${#_tasks_by_stack[@]} -eq 0 ]]; then
+            _log INFO "No running Swarm tasks found."
+            return
+        fi
+
+        echo ""
+        echo "${bld}SWARM STACKS${rst}"
+        local task_header="NAME"$'\t'"NODE"$'\t'"DESIRED STATE"$'\t'"CURRENT STATE"
+        while IFS= read -r stk; do
+            [[ -n "$stk" ]] || continue
+            echo ""
+            printf "%s%s%s\n" "${mgn}" "$stk" "${rst}"
+            printf "%s" "${_tasks_by_stack[$stk]}" | _format_tabular_data "$task_header"
+        done < <(printf '%s\n' "${!_tasks_by_stack[@]}" | sort)
+        return
+    fi
+
+    # Flat view: every container, running or not with -a/--all; running only otherwise.
     local ps_all_flag=()
     [[ "$show_all" == true ]] && ps_all_flag=(--all)
     local container_data
@@ -1699,49 +1759,6 @@ stack_ps() {
             }' \
             | _format_tabular_data "CONTAINER ID"$'\t'"NAME"$'\t'"STATUS"$'\t'"PORTS"
     fi
-
-    # Swarm services/tasks: one ls + one inspect + one ps call, grouped locally by stack.
-    if [[ "${swarm_active:-false}" == "true" ]]; then
-        local sids
-        sids="$(docker service ls -q 2>/dev/null)"
-        if [[ -n "$sids" ]]; then
-            # shellcheck disable=SC2086  # word-splitting the id list is intended
-            local svc stk task rest
-            declare -A _stack_of_svc=() _tasks_by_stack=()
-
-            # service full-name -> stack namespace (one inspect call for all)
-            while IFS=$'\t' read -r svc stk; do
-                [[ -n "$svc" ]] && _stack_of_svc["$svc"]="$stk"
-            done < <(docker service inspect \
-                        --format '{{.Spec.Name}}{{"\t"}}{{index .Spec.Labels "com.docker.stack.namespace"}}' \
-                        $sids 2>/dev/null)
-
-            # tasks in one call; default: running only; with --all: full history
-            local task_filter=()
-            [[ "$show_all" != true ]] && task_filter=(--filter "desired-state=running")
-            while IFS=$'\t' read -r task rest; do
-                [[ -n "$task" ]] || continue
-                svc="${task%.*}"                               # drop .slot/.nodeid
-                stk="${_stack_of_svc[$svc]:-}"
-                [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
-                _tasks_by_stack["$stk"]+="${task}"$'\t'"${rest}"$'\n'
-            done < <(docker service ps $sids "${task_filter[@]}" --no-trunc \
-                        --format '{{.Name}}{{"\t"}}{{.Node}}{{"\t"}}{{.DesiredState}}{{"\t"}}{{.CurrentState}}' \
-                        2>/dev/null)
-
-            if [[ ${#_tasks_by_stack[@]} -gt 0 ]]; then
-                echo ""
-                echo "${bld}SWARM STACKS${rst}"
-                local task_header="NAME"$'\t'"NODE"$'\t'"DESIRED STATE"$'\t'"CURRENT STATE"
-                while IFS= read -r stk; do
-                    [[ -n "$stk" ]] || continue
-                    echo ""
-                    printf "%s%s%s\n" "${mgn}" "$stk" "${rst}"
-                    printf "%s" "${_tasks_by_stack[$stk]}" | _format_tabular_data "$task_header"
-                done < <(printf '%s\n' "${!_tasks_by_stack[@]}" | sort)
-            fi
-        fi
-    fi
 }
 
 net_info() {
@@ -1751,14 +1768,14 @@ net_info() {
     _log STEP "net_info: action=$action"
 
     case "$action" in
-        h|host|--host)
+        -h|--host)
             printf "Host IP : %s\n" \
                 "$(curl -fsSL ifconfig.me 2>/dev/null || echo 'unavailable')"
             ;;
-        i|inspect|--inspect)
+        -i|--inspect)
             "$csm_cmd" network inspect "$target"
             ;;
-        l|ls|list|--list|"")
+        -l|-ls|--list|"")
             "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
                 | sort \
                 | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
@@ -1780,7 +1797,7 @@ manage_config() {
     shift || true
     _log STEP "manage_config: action=$action"
     case "$action" in
-        show|--show)
+        -s|--show)
             _log INFO "Active configuration:"
             printf "  %-28s = %s\n" \
                 "csm_cmd:"      "${csm_cmd:-<not detected>}" \
@@ -1793,12 +1810,12 @@ manage_config() {
                 "csm_templates:" "$csm_templates"  \
                 "csm_secrets:"   "$csm_secrets"  \
             ;;
-        edit|--edit)
+        -e|--edit)
             local ucfg="${csm_configs}/user.conf"
             if [[ ! -f "$ucfg" ]]; then mkdir -p "$csm_configs"; touch "$ucfg"; fi
             "${EDITOR:-vi}" "$ucfg"
             ;;
-        reload|--reload)
+        -r|--reload)
             _setup_variables
             _log PASS "Configuration reloaded."
             ;;
@@ -2149,27 +2166,29 @@ ${bld}Information:${rst}
  in | inspect   | -i | --inspect    <stack>     Inspect + validate stack config
  lg | logs      | -g | --logs       <stack> [n] Display logs (default: last 50 lines)
  ls | list      | -l | --list [flags]           List all stacks (default: no ports)
-                      [ p | ports ]             Lists all stacks with ports displayed
-                      [ no-unmanaged ]          Skip unmanaged compose project detection
- ps | process   | -p | --process    [stack]     Show container/service status; omit <stack> to
-                                                    list all, add a/all to include stopped ones
+                      [-p|--ports]              Lists all stacks with ports displayed
+                      [--no-unmanaged]            Skip unmanaged compose project detection
+ ps | process   | -p | --process    [stack]     Show status of <stack> containers in a list;
+                                                    omit <stack> to list all running containers (flat)
+                      [-a|--all]                    No stack: list ALL containers, any status (flat)
+                      [-s|--stacks]                 No stack: per-stack Swarm breakdown (running only)
  tm | template  | -t | --template   [action]    Template management (not yet implemented)
  nt | net       | -n | --net        [action]    Network information (subcommands)
-                      [ host ]                      Display host networking info
-                      [ inspect ]   <name>          Inspect specific container network
-                      [ list ]                      List container networks on host
+                      [-h|--host]               Display host networking info
+                      [-i|--inspect] <name>     Inspect specific container network
+                      [-l|--list]               List container networks on host
 
 ${bld}Configuration:${rst}
  cg | config         | --config      [action]   CSM Configuration settings management
-                      [ show ]                      Display active configuration (default)
-                      [ edit ]                      Edit/Update CSM config variables
-                      [ reload ]                    Reload current config variables
+                      [ -e|--edit]                 Edit/Update CSM config variables
+                      [ -r|--reload]               Reload current config variables
+                      [ -s|--show]                 Display active configuration (default)
 
 ${bld}Secrets:${rst}
  sc | secret    | -s | --secret       [action]  Create a Docker secret (swarm required)
-                      [ ls | list ]                 List all Docker secrets
-                      [ nw | new ] <name>           Explicitly create a Docker secret
-                      [ rm | remove ] <name>        Remove a Docker secret and its backup file
+                      [ -l|--list]                 List all Docker secrets
+                      [ -n|--new] <name>           Explicitly create a Docker secret
+                      [ -r|--remove] <name>        Remove a Docker secret and its backup file
 
 ${bld}Maintenance:${rst}
  fp |                | --fix-perms    [stack]   Fix permissions on CSM dir or one stack
@@ -2188,7 +2207,7 @@ ${bld}Options:${rst}
  al | aliases   | -a | --aliases                Print shell aliases to eval in your shell rc
  hp | help      | -h | --help                   Show this help
  vn | version   | -v | --version                Show version
-                      [ u | update ]            Re-run the installer to upgrade csm (sudo for system installs)
+                      [-u|--update]             Re-run the installer to upgrade csm (sudo for system installs)
       info           | --info                   Show CSM, runtime, and environment diagnostic info
 
 ${bld}Notes:${rst}
@@ -2268,7 +2287,7 @@ main() {
         mg| migrate     |--migrate  )   csm_migrate "${2:-}"; exit 0 ;;
         vn| version     |--version  )
             case "${2:-}" in
-                u | update) csm_update ;;
+                -u      |--update) csm_update ;;
                 *)          echo "Container Stack Manager v-${mgn}${csm_version}${rst}" ;;
             esac
             exit 0
@@ -2279,30 +2298,31 @@ main() {
     shift || true
 
     case "$cmd" in
-        cr| create|new  |--create)      stack_create            "$@" ;;
-        ed| edit        |--edit)        stack_edit              "$@" ;;
-        rn| rename      |--rename)      stack_rename            "$@" ;;
-        bu| backup      |--backup)      stack_backup            "$@" ;;
-        ls| list        |--list)        stack_list              "$@" ;;
-        rc| recreate    |--recreate)    stack_recreate          "$@" ;;
-        dt| delete      |--delete)      stack_delete            "$@" ;;
-        rm| remove      |--remove)      stack_ops "remove"      "$@" ;;
-        xx| purge       |--purge)       stack_purge             "$@" ;;
-        bn| bounce      |--bounce)      stack_ops "bounce"      "$@" ;;
-        up              |--up)          stack_ops "up"          "$@" ;;
-        dn| down        |--down)        stack_ops "down"        "$@" ;;
-        rs| restart     |--restart)     stack_ops "restart"     "$@" ;;
-        sp| stop        |--stop)        stack_ops "stop"        "$@" ;;
-        st| start       |--start)       stack_ops "start"       "$@" ;;
-        ud| update      |--update)      stack_ops "update"      "$@" ;;
-        in| inspect     |--inspect)     stack_info "inspect"    "$@" ;;
-        lg| logs        |--logs)        stack_info "logs"       "$@" ;;
-        ps| process     |--process)     stack_ps                "$@" ;;
-        nt| net         |--net)         net_info                "$@" ;;
-        cg| config      |--config)      manage_config           "$@" ;;
-        tm| template    |--template)    manage_template         "$@" ;;
-        sc| secret      |--secret)      secret_dispatch         "$@" ;;
-        fp              |--fix-perms)   stack_fix_perms         "$@" ;;
+        cr|create   |--create)      stack_create            "$@" ;;
+        nw|new      |--new)         stack_create            "$@" ;;
+        ed|edit     |--edit)        stack_edit              "$@" ;;
+        rn|rename   |--rename)      stack_rename            "$@" ;;
+        bu|backup   |--backup)      stack_backup            "$@" ;;
+        ls|list     |--list)        stack_list              "$@" ;;
+        rc|recreate |--recreate)    stack_recreate          "$@" ;;
+        dt|delete   |--delete)      stack_delete            "$@" ;;
+        rm|remove   |--remove)      stack_ops "remove"      "$@" ;;
+        xx|purge    |--purge)       stack_purge             "$@" ;;
+        bn|bounce   |--bounce)      stack_ops "bounce"      "$@" ;;
+        up          |--up)          stack_ops "up"          "$@" ;;
+        dn|down     |--down)        stack_ops "down"        "$@" ;;
+        rs|restart  |--restart)     stack_ops "restart"     "$@" ;;
+        sp|stop     |--stop)        stack_ops "stop"        "$@" ;;
+        st|start    |--start)       stack_ops "start"       "$@" ;;
+        ud|update   |--update)      stack_ops "update"      "$@" ;;
+        in|inspect  |--inspect)     stack_info "inspect"    "$@" ;;
+        lg|logs     |--logs)        stack_info "logs"       "$@" ;;
+        ps|process  |--process)     stack_ps                "$@" ;;
+        nt|net      |--net)         net_info                "$@" ;;
+        cg|config   |--config)      manage_config           "$@" ;;
+        tm|template |--template)    manage_template         "$@" ;;
+        sc|secret   |--secret)      secret_dispatch         "$@" ;;
+        fp          |--fix-perms)   stack_fix_perms         "$@" ;;
         *) _log FAIL "Unknown command: '${mgn}$cmd${rst}'"; show_help; exit 1 ;;
     esac
 }
