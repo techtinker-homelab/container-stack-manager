@@ -1732,7 +1732,7 @@ stack_ps() {
 
         echo ""
         echo "${bld}SWARM STACKS${rst}"
-        local task_header="NAME"$'\t'"NODE"$'\t'"DESIRED STATE"$'\t'"CURRENT STATE"
+        local task_header="NODE"$'\t'"NAME"$'\t'"DESIRED STATE"$'\t'"CURRENT STATE"
         while IFS= read -r stk; do
             [[ -n "$stk" ]] || continue
             echo ""
