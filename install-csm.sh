@@ -826,6 +826,82 @@ _detect_runtime() {
     return 0
 }
 
+# Echoes the distro-appropriate package refresh/upgrade command (no sudo prefix).
+_pkg_update_cmd() {
+    case "${pkg_mgr:-}" in
+        apt|apt-get|nala) echo "$pkg_mgr update" ;;
+        dnf|yum)          echo "$pkg_mgr makecache --refresh" ;;
+        pacman)           echo "pacman -Syu" ;;
+        slackpkg)         echo "slackpkg update" ;;
+        *)                echo "" ;;
+    esac
+}
+
+# Refreshes the package database with elevation. Returns non-zero on failure.
+_pkg_update() {
+    local cmd
+    cmd="$(_pkg_update_cmd)"
+    [[ -z "$cmd" ]] && { _log WARN "No package manager to refresh."; return 1; }
+    # shellcheck disable=SC2086
+    _exec_cmd $cmd
+}
+
+# Prompts for a runtime and echoes "docker" or "podman"; aborts on quit.
+_choose_runtime() {
+    if [[ "$forced_mode" == 1 ]]; then
+        _log INFO "No container runtime found; installing Docker (force mode default)." >&2
+        echo "docker"; return 0
+    fi
+    _log INFO "No container runtime found. Choose one to install:" >&2
+    _log INFO "  1) Docker  (via the get.docker.com convenience script)" >&2
+    _log INFO "  2) Podman  (via the system package manager)" >&2
+    _log INFO "  q) Quit — install a runtime manually and re-run" >&2
+    local choice=""
+    read -r -p "${ylw}${bld} Select [1/2/q] (default 1): ${rst}" choice
+    case "$choice" in
+        2|podman)      echo "podman" ;;
+        q|Q|quit)      echo "quit" ;;
+        *)             echo "docker" ;;
+    esac
+}
+
+# Installs a single runtime. Returns non-zero on any failure (never exits).
+_install_runtime_one() {
+    local runtime="$1"
+    case "$runtime" in
+        docker)
+            _log WARN "Docker will be installed by downloading and running the get.docker.com convenience script (as root)."
+            if [[ "$forced_mode" != 1 ]] && ! _confirm_yes "Download and run the get.docker.com install script?"; then
+                _log WARN "Docker installation declined."
+                return 1
+            fi
+            _log STEP "_install_docker: downloading get.docker.com..."
+            local docker_script
+            docker_script="$(mktemp /tmp/get-docker.XXXXXX.sh)" \
+                || { _log WARN "Failed to create temp file for Docker installer."; return 1; }
+            if ! curl -fsSL https://get.docker.com -o "$docker_script"; then
+                rm -f "$docker_script"; _log WARN "Failed to download Docker installer."; return 1
+            fi
+            _log STEP "_install_docker: running installer..."
+            if ! $var_sudo sh "$docker_script"; then
+                rm -f "$docker_script"; _log WARN "Docker installation failed."; return 1
+            fi
+            rm -f "$docker_script"
+            _log PASS "Docker installed: $(docker --version)"
+            csm_runtime="docker"
+            ;;
+        podman)
+            _log STEP "_install_podman: installing via package manager..."
+            _install_pkg podman || { _log WARN "Podman installation failed."; return 1; }
+            _check_cmd podman || { _log WARN "Podman installed but not on PATH."; return 1; }
+            _log PASS "Podman installed: $(podman --version)"
+            csm_runtime="podman"
+            ;;
+        *) _log WARN "Unsupported runtime: $runtime"; return 1 ;;
+    esac
+    return 0
+}
+
 _install_runtime() {
     if _detect_runtime; then
         _log STEP "Container runtime already installed."
@@ -834,51 +910,37 @@ _install_runtime() {
 
     local runtime="${1:-}"
 
-    # No runtime present and none requested: let the user pick one.
-    if [[ -z "$runtime" ]]; then
-        if [[ "$forced_mode" == 1 ]]; then
-            runtime="docker"
-            _log INFO "No container runtime found; installing Docker (force mode default)."
-        else
-            _log INFO "No container runtime found. Choose one to install:"
-            _log INFO "  1) Docker  (via the get.docker.com convenience script)"
-            _log INFO "  2) Podman  (via the system package manager)"
-            local choice=""
-            read -r -p "${ylw}${bld} Select [1/2] (default 1): ${rst}" choice
-            case "$choice" in
-                2|podman) runtime="podman" ;;
-                *)        runtime="docker" ;;
-            esac
+    while true; do
+        [[ -z "$runtime" ]] && runtime="$(_choose_runtime)"
+        if [[ "$runtime" == "quit" ]]; then
+            _die "No container runtime installed. Install Docker or Podman manually, then re-run."
         fi
-    fi
 
-    case "$runtime" in
-        docker)
-            _log WARN "Docker will be installed by downloading and running the get.docker.com convenience script (as root)."
-            if [[ "$forced_mode" != 1 ]] && ! _confirm_yes "Download and run the get.docker.com install script?"; then
-                _log EXIT "Docker installation declined. Install Docker manually, then re-run the installer."
-            fi
-            _log STEP "_install_docker: downloading get.docker.com..."
-            local docker_script
-            docker_script="$(mktemp /tmp/get-docker.XXXXXX.sh)" \
-                || _die "Failed to create temp file for Docker installer."
-            curl -fsSL https://get.docker.com -o "$docker_script" \
-                || { rm -f "$docker_script"; _die "Failed to download Docker installer."; }
-            _log STEP "_install_docker: running installer..."
-            $var_sudo sh "$docker_script" \
-                || { rm -f "$docker_script"; _die "Docker installation failed."; }
-            rm -f "$docker_script"
-            _log PASS "Docker installed: $(docker --version)"
-            csm_runtime="docker"
-            ;;
-        podman)
-            _log STEP "_install_podman: installing via package manager..."
-            _install_pkg podman
-            _log PASS "Podman installed: $(podman --version)"
-            csm_runtime="podman"
-            ;;
-        *) _log EXIT "Unsupported runtime: $runtime" ;;
-    esac
+        if _install_runtime_one "$runtime"; then
+            return 0
+        fi
+
+        _log FAIL "Failed to install ${runtime}."
+
+        if [[ "$forced_mode" == 1 ]]; then
+            _die "Runtime install failed (force mode). Update packages manually and re-run."
+        fi
+
+        # Offer to elevate and refresh packages, then retry the same runtime.
+        local upd_cmd
+        upd_cmd="$(_pkg_update_cmd)"
+        if [[ -n "$upd_cmd" ]] && _confirm_yes "Update the system with elevated privileges and try again? (sudo ${upd_cmd})"; then
+            _pkg_update || _log WARN "System update reported errors; retrying install anyway."
+            continue
+        fi
+
+        # Declined (or no package manager): show the manual command, then re-ask which runtime.
+        if [[ -n "$upd_cmd" ]]; then
+            _log INFO "Update your system manually, then this installer can try again:"
+            _log INFO "  ${ylw}sudo ${upd_cmd}${rst}"
+        fi
+        runtime=""
+    done
 }
 
 _detect_swarm() {
