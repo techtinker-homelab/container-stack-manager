@@ -832,7 +832,26 @@ _install_runtime() {
         return 0
     fi
 
-    local runtime="${1:-docker}"
+    local runtime="${1:-}"
+
+    # No runtime present and none requested: let the user pick one.
+    if [[ -z "$runtime" ]]; then
+        if [[ "$forced_mode" == 1 ]]; then
+            runtime="docker"
+            _log INFO "No container runtime found; installing Docker (force mode default)."
+        else
+            _log INFO "No container runtime found. Choose one to install:"
+            _log INFO "  1) Docker  (via the get.docker.com convenience script)"
+            _log INFO "  2) Podman  (via the system package manager)"
+            local choice=""
+            read -r -p "${ylw}${bld} Select [1/2] (default 1): ${rst}" choice
+            case "$choice" in
+                2|podman) runtime="podman" ;;
+                *)        runtime="docker" ;;
+            esac
+        fi
+    fi
+
     case "$runtime" in
         docker)
             _log WARN "Docker will be installed by downloading and running the get.docker.com convenience script (as root)."
