@@ -474,7 +474,7 @@ _derive_csm_paths() {
 
 _vars_setup() {
     var_defaults
-    _detect_runtime
+    _detect_runtime || true
 
     # Variable order for iteration
     declare -ga csm_var_order
