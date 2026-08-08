@@ -1761,6 +1761,68 @@ stack_ps() {
     fi
 }
 
+# usage: stack_vol <stack> <list|path|shell|pull|push> [volume] [host_path]
+stack_vol() {
+    local stack action vol hostpath image full node here
+    stack="$(_require_name "${1:-}")"
+    action="${2:-list}"
+    vol="${3:-}"
+    hostpath="${4:-}"
+    image="${CSM_VOL_IMAGE:-alpine:3.22}"
+
+    # Accept a short volume name or the full stack-prefixed name.
+    case "$vol" in
+        "")           ;;
+        "${stack}_"*) full="$vol" ;;
+        *)            full="${stack}_${vol}" ;;
+    esac
+
+    # Flag swarm stacks scheduled on another node.
+    if [[ "$csm_cmd" == "docker" && "${swarm_active:-false}" == "true" ]]; then
+        node="$(docker stack ps "$stack" --filter desired-state=running --format '{{.Node}}' 2>/dev/null | head -n1)"
+        here="$(docker info -f '{{.Name}}' 2>/dev/null)"
+        if [[ -n "$node" && "$node" != "$here" ]]; then
+            _log WARN "Stack '${cyn}$stack${rst}' runs on '$node', not '$here' — local volume is empty or stale."
+        fi
+    fi
+
+    case "$action" in
+        list)
+            _log INFO "Volumes for '${cyn}$stack${rst}':"
+            "$csm_cmd" volume ls --format '{{.Name}}' | grep "^${stack}_" | sed 's/^/  /' || true
+            ;;
+        path)
+            [[ -n "$full" ]] || _log EXIT "path needs a volume name"
+            "$csm_cmd" volume inspect -f '{{ .Mountpoint }}' "$full"
+            ;;
+        shell)
+            [[ -n "$full" ]] || _log EXIT "shell needs a volume name"
+            _log INFO "Shell on '$full' at /data"
+            "$csm_cmd" run --rm -it -v "$full":/data -w /data "$image" sh
+            ;;
+        pull)
+            [[ -n "$full" && -n "$hostpath" ]] || _log EXIT "pull needs <vol> <dest-dir>"
+            mkdir -p "$hostpath"
+            "$csm_cmd" run --rm -v "$full":/data:ro -v "$(realpath "$hostpath")":/out "$image" \
+                tar -C /data -czf "/out/${full}.tar.gz" .
+            _log PASS "Wrote ${hostpath%/}/${full}.tar.gz"
+            ;;
+        push)
+            [[ -n "$full" && -n "$hostpath" ]] || _log EXIT "push needs <vol> <tarball>"
+            [[ -f "$hostpath" ]] || _log EXIT "Tarball not found: ${ylw}$hostpath${rst}"
+            _log WARN "push extracts over live data in '$full'. Stop the stack first: ${mgn}csm stop $stack${rst}"
+            if [[ "$forced_mode" != 1 ]] && ! _confirm_no "Proceed with restore into '$full'?"; then
+                _log INFO "push cancelled."
+                return 0
+            fi
+            "$csm_cmd" run --rm -v "$full":/data -v "$(realpath "$hostpath")":/in.tar.gz:ro "$image" \
+                tar -C /data -xzf /in.tar.gz
+            _log PASS "Restored into '$full'"
+            ;;
+        *) _log EXIT "Unknown volume action '${mgn}$action${rst}' (options: list, path, shell, pull, push)" ;;
+    esac
+}
+
 net_info() {
     local action="${1:-list}"
     local target="${2:-${csm_network}}"
@@ -2178,6 +2240,15 @@ ${bld}Information:${rst}
                       [-i|--inspect] <name>     Inspect specific container network
                       [-l|--list]               List container networks on host
 
+${bld}Volumes:${rst}
+ vo | volume         | --volume      <stack> [action] [vol] [path]
+                      [ list]                   List volumes for <stack> (default)
+                      [ path]  <vol>            Print a volume's host mountpoint
+                      [ shell] <vol>            Open a shell in the volume at /data
+                      [ pull]  <vol> <dest-dir> Archive volume to <dest-dir>/<vol>.tar.gz
+                      [ push]  <vol> <tarball>  Restore a tarball into the volume
+                                                    Helper image via \$CSM_VOL_IMAGE (default alpine)
+
 ${bld}Configuration:${rst}
  cg | config         | --config      [action]   CSM Configuration settings management
                       [ -e|--edit]                 Edit/Update CSM config variables
@@ -2319,6 +2390,7 @@ main() {
         in|inspect  |--inspect)     stack_info "inspect"    "$@" ;;
         lg|logs     |--logs)        stack_info "logs"       "$@" ;;
         ps|process  |--process)     stack_ps                "$@" ;;
+        vo|volume   |--volume)      stack_vol               "$@" ;;
         nt|net      |--net)         net_info                "$@" ;;
         cg|config   |--config)      manage_config           "$@" ;;
         tm|template |--template)    manage_template         "$@" ;;
