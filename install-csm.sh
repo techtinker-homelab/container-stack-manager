@@ -1448,6 +1448,62 @@ _setup_symlinks() {
     done
 }
 
+# Ensures ~/.local/bin is on PATH for user installs, appending to the shell rc on consent.
+_ensure_user_path() {
+    [[ "${system_mode:-0}" == 1 ]] && return 0
+
+    local bin_dir="${user_home}/.local/bin"
+
+    # Already on PATH: nothing to do.
+    case ":${PATH}:" in
+        *":${bin_dir}:"*) _log STEP "_ensure_user_path: ${bin_dir} already on PATH"; return 0 ;;
+    esac
+
+    # Pick the interactive rc for the user's shell.
+    local shell_rc
+    case "$(basename "${SHELL:-/bin/bash}")" in
+        zsh) shell_rc="${user_home}/.zshrc" ;;
+        *)   shell_rc="${user_home}/.bashrc" ;;
+    esac
+
+    local manual_cmd="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ${shell_rc}"
+
+    # Never edit a symlinked rc — it likely belongs to a managed dotfiles repo.
+    if [[ -L "$shell_rc" ]]; then
+        _log WARN "${shell_rc} is a symlink (managed dotfiles); not editing it."
+        _log INFO "Add ~/.local/bin to your PATH manually:"
+        _log INFO "  ${manual_cmd}"
+        return 0
+    fi
+
+    local marker="# Added by CSM installer: ~/.local/bin on PATH"
+    if [[ -f "$shell_rc" ]] && grep -qF "$marker" "$shell_rc"; then
+        _log STEP "_ensure_user_path: PATH export already present in ${shell_rc}"
+        _log INFO "~/.local/bin is set in ${shell_rc}; run 'source ${shell_rc}' or open a new shell."
+        return 0
+    fi
+
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would add ~/.local/bin to PATH in ${shell_rc}"
+        return 0
+    fi
+
+    if [[ "$forced_mode" != 1 ]] && ! _confirm_yes "Add ~/.local/bin to your PATH in ${shell_rc}?"; then
+        _log INFO "Skipped PATH update. Add it manually:"
+        _log INFO "  ${manual_cmd}"
+        return 0
+    fi
+
+    if ! printf '\n%s\nexport PATH="$HOME/.local/bin:$PATH"\n' "$marker" >> "$shell_rc"; then
+        _log WARN "Could not write to ${shell_rc}. Add it manually:"
+        _log INFO "  ${manual_cmd}"
+        return 0
+    fi
+
+    _log PASS "Added ~/.local/bin to PATH in ${shell_rc}"
+    _log INFO "Run 'source ${shell_rc}' or open a new shell for csm to be found."
+}
+
 _verify_ownership() {
     if [[ "${system_mode:-0}" == 0 ]]; then
         _log STEP "_verify_ownership: skipped for user install"
@@ -1879,16 +1935,13 @@ _install_csm() {
     _setup_folders
     _setup_files
     _setup_symlinks
+    _ensure_user_path
     _verify_ownership
 
     echo ""
     _log PASS "CSM installation complete!"
     echo ""
     _log INFO "Next steps:"
-    if [[ "${system_mode:-0}" == 0 ]]; then
-        _log INFO "  0. Ensure ~/.local/bin is in your PATH:"
-        _log INFO "       echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc  # or ~/.zshrc"
-    fi
     _log INFO "  1. Edit user.conf      : csm --config edit"
     _log INFO "  2. View your stacks    : csm --list"
     _log INFO "  3. Show commands list  : csm --help"

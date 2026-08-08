@@ -2281,11 +2281,12 @@ main() {
     fi
 
     case "$cmd" in
-        al| aliases     |--aliases  )   _print_aliases; exit 0 ;;
+        al| aliases     |--aliases )    _print_aliases; exit 0 ;;
         hp| *help       |"")            show_help; exit 0 ;;
-            info        |--info     )   show_info; exit 0 ;;
-        mg| migrate     |--migrate  )   csm_migrate "${2:-}"; exit 0 ;;
-        vn| version     |--version  )
+            info        |--info    )    show_info; exit 0 ;;
+            status      |--status  )    show_info; exit 0 ;;
+        mg| migrate     |--migrate )    csm_migrate "${2:-}"; exit 0 ;;
+        vn| version     |--version )
             case "${2:-}" in
                 -u      |--update) csm_update ;;
                 *)          echo "Container Stack Manager v-${mgn}${csm_version}${rst}" ;;
