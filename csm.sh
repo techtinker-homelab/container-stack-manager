@@ -285,6 +285,19 @@ _detect_runtime() {
     fi
 }
 
+# Prints the host path of the runtime's API socket. Rootless Podman keeps its
+# socket under the user's runtime dir, not /var/run.
+_runtime_socket() {
+    _detect_runtime
+    if [[ "${csm_cmd}" != "podman" ]]; then
+        printf '/var/run/docker.sock\n'
+    elif [[ "$(id -u)" -eq 0 ]]; then
+        printf '/run/podman/podman.sock\n'
+    else
+        printf '%s/podman/podman.sock\n' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    fi
+}
+
 _detect_swarm() {
     if [[ -v swarm_active ]]; then
         [[ "$swarm_active" == "true" ]] && return 0 || return 1
@@ -2067,6 +2080,8 @@ _print_aliases() {
     _setup_variables
     _detect_runtime
     _log STEP "_print_aliases: genssh, ctupdate, cds"
+    local runtime_sock
+    runtime_sock="$(_runtime_socket)"
     cat <<ALIAS
 # Container Stack Manager — shell helpers
 # Source this in your shell rc:  eval "\$(csm --aliases)"
@@ -2078,9 +2093,11 @@ ipvpn() { echo "Container IP: \$(${csm_cmd} container exec -it "\${1}" curl -fsS
             echo "     Host IP: \$(curl -fsSL http://ifconfig.me 2>/dev/null || wget -qO- http://ifconfig.me)"; }
 # Create encryption key
 genkey() { openssl rand -hex \${1:-32}; }
+# Watchtower speaks the Docker API, so the socket always mounts to /var/run/docker.sock inside.
 wtup() {
     [[ -n \$1 ]] || { echo "Usage: wtup <container-name>"; return 1; }
-    $csm_cmd run --rm --name "\$1-update" -v /var/run/$csm_cmd.sock:/var/run/$csm_cmd.sock ghcr.io/nicholas-fedor/watchtower --run-once "\$1"
+    [[ -S ${runtime_sock} ]] || { echo "wtup: runtime socket ${runtime_sock} not found"; return 1; }
+    ${csm_cmd} run --rm --name "\$1-update" -v ${runtime_sock}:/var/run/docker.sock ghcr.io/nicholas-fedor/watchtower --run-once "\$1"
 }
 # cd into stacks directory or a specific stack
 function cds { cd "${csm_dir}\${1:+/\$1}"; }
