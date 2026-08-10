@@ -43,7 +43,7 @@ chmod +x install-csm.sh
 ### Repository (Pre-install)
 ```
 ./<repo>/
-├── csm.sh          ← Main runtime script, symlinked to ~/.local/bin/csm (or /usr/local/bin/csm)
+├── csm.sh          ← Main runtime script, symlinked to ~/.local/bin/csm and sm (or /usr/local/bin)
 ├── install-csm.sh  ← One-shot installer (run once; sets up the environment)
 ├── local.env       ← Environment template for local (non-swarm) stacks
 ├── local.yml       ← Compose scaffold copied into every new local-scope stack
@@ -90,7 +90,8 @@ $HOME/stacks/  (user)  or  /srv/stacks/        (system)   ← CSM root directory
 
 ## Quick Start
 
-Once installed, the `csm` command is available system-wide.
+Once installed, the `csm` command is available system-wide. `sm` is a symlink to
+the same script, usable anywhere `csm` is.
 
 ### Create a new stack
 Creates the folder structure and skeleton `compose.yml` for a container stack (scaffolded from `local.yml`/`swarm.yml` — see [File Layout](#file-layout) above):

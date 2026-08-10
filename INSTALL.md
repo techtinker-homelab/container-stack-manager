@@ -65,6 +65,9 @@ matching `CSM_CORE_*_OWNER` variable before running the installer.
 | User (default) | _(none)_ / `--user` | `$HOME/stacks` | `~/.local/bin/csm` | no |
 | System | `--system` | `/srv/stacks` | `/usr/local/bin/csm` | yes |
 
+Both modes also link the short name `sm` beside `csm` in the same directory. An
+existing `sm` from another tool is left alone and the short name is skipped.
+
 A system install also creates a `~/stacks → /srv/stacks` convenience symlink
 and a shared runtime group (`docker` or `podman`, GID 2000 by default) so
 multiple local users can manage the same stacks.
@@ -147,7 +150,8 @@ force + dry-run + debug in one go.
    7. Build the directory structure under `CSM_DIR`
    8. Copy core files (`csm.sh`, the compose/env templates) into `.configs/`
       and write `user.conf`
-   9. Symlink `csm` into `/usr/local/bin` (system) or `~/.local/bin` (user)
+   9. Symlink `csm` and the short name `sm` into `/usr/local/bin` (system) or
+      `~/.local/bin` (user)
    10. _(System only)_ Create the `~/stacks` convenience symlink and verify
        group ownership on `CSM_DIR`
 

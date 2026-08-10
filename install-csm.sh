@@ -1446,6 +1446,56 @@ _setup_symlinks() {
             fi
         fi
     done
+
+    _link_sm
+}
+
+# Links the short name `sm` beside `csm`. An `sm` belonging to another tool is
+# left untouched; only a link already resolving to csm.sh is refreshed.
+_link_sm() {
+    local sm_link="${bin_link%/*}/sm"
+    local target="${csm_configs}/${CSM_CORE_FILE}"
+    local needs_sudo=0
+    [[ "${system_mode:-0}" == 1 && "$sm_link" == /usr/local/bin/* ]] && needs_sudo=1
+
+    if [[ -e "$sm_link" || -L "$sm_link" ]] \
+        && [[ "$(readlink -f "$sm_link")" != "$(readlink -f "$target")" ]]; then
+        _log WARN "$sm_link belongs to another tool; not linking the csm short name."
+        return 0
+    fi
+
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would create symlink: $sm_link -> $target"
+        return 0
+    fi
+
+    if [[ "$needs_sudo" == 1 ]]; then
+        $var_sudo ln -snf "$target" "$sm_link"
+    else
+        ln -snf "$target" "$sm_link"
+    fi
+    _log STEP "Linked short name: $sm_link"
+}
+
+# Removes the `sm` link only while it still resolves to CSM's core script.
+_unlink_sm() {
+    local sm_link="${bin_link%/*}/sm"
+    [[ -L "$sm_link" ]] || return 0
+
+    if [[ "$(readlink -f "$sm_link")" != "$(readlink -f "${csm_configs}/${CSM_CORE_FILE}")" ]]; then
+        _log STEP "$sm_link belongs to another tool; leaving it in place"
+        return 0
+    fi
+
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would remove short-name symlink: $sm_link"
+    elif [[ "${system_mode:-0}" == 1 ]]; then
+        _log STEP "Removing short-name symlink: $sm_link"
+        $var_sudo rm -f "$sm_link"
+    else
+        _log STEP "Removing short-name symlink: $sm_link"
+        rm -f "$sm_link"
+    fi
 }
 
 # Ensures ~/.local/bin is on PATH for user installs, appending to the shell rc on consent.
@@ -1559,6 +1609,8 @@ _remove_mode_symlinks() {
     else
         _log STEP "Binary symlink $bin_link does not exist"
     fi
+
+    _unlink_sm
 
     if [[ "${system_mode:-0}" == 1 ]]; then
         if [[ -L "$csm_link" ]]; then
@@ -1889,6 +1941,7 @@ _update_csm() {
         $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
         ln -snf "${csm_dir}" "$csm_link"
     fi
+    _link_sm
 
     # Bump CSM_VERSION only if csm.sh was actually replaced, then persist config.
     if [[ -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then

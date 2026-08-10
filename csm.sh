@@ -2229,6 +2229,7 @@ show_help() {
 ${bld}Container Stack Manager (CSM) v-${mgn}${csm_version}${rst}
 
 ${bld}Usage:${rst} csm <command> [<stack-name>] [options]
+       ${bld}sm${rst} is the same command under a shorter name.
 
 ${bld}Stack Lifecycle:${rst}
  cr | create | new | -c | --create  <stack>     Create a new stack directory + compose scaffold
