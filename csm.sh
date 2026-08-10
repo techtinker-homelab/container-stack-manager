@@ -1024,6 +1024,32 @@ _load_stack_env() {
     done < "$env_file"
 }
 
+# Waits until a removed swarm stack's services and networks are fully torn down.
+_swarm_wait_removed() {
+    local stack_name="$1" max="${2:-30}" n=0 svc net
+    while (( n < max )); do
+        svc="$(docker service ls --filter "label=com.docker.stack.namespace=$stack_name" -q 2>/dev/null || true)"
+        net="$(docker network ls --filter "label=com.docker.stack.namespace=$stack_name" -q 2>/dev/null || true)"
+        [[ -z "$svc" && -z "$net" ]] && return 0
+        sleep 1
+        n=$((n + 1))
+    done
+    return 1
+}
+
+# Runs a swarm deploy; on an immutable-field failure, points the user at `csm bounce`.
+_swarm_deploy() {
+    local stack_name="$1"; shift
+    local out rc
+    out="$("$@" 2>&1)" && rc=0 || rc=$?
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    if (( rc != 0 )) && grep -qiE 'mode change is not allowed|endpoint_mode' <<<"$out"; then
+        _log WARN "An immutable service field changed; an in-place update can't apply it."
+        _log WARN "Recreate the stack instead: ${mgn}csm bounce ${stack_name}${rst}"
+    fi
+    return "$rc"
+}
+
 stack_ops() {
     local action stack_name file
     action="$1"
@@ -1038,7 +1064,7 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if docker stack deploy --detach=true -c "$file" "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy --detach=true -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' started."
                     else
                         _log EXIT "Failed to start Swarm stack '${cyn}$stack_name${rst}'."
@@ -1116,7 +1142,7 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if docker stack deploy -c "$file" "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' restarted."
                     else
                         _log EXIT "Failed to restart Swarm stack '${cyn}$stack_name${rst}'."
@@ -1135,14 +1161,19 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if docker stack deploy -c "$file" "$stack_name" --prune; then
-                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' bounced (redeployed)."
+                    _log STEP "Bounce: removing Swarm stack '$stack_name' before redeploy."
+                    docker stack rm "$stack_name" >/dev/null 2>&1 || true
+                    if ! _swarm_wait_removed "$stack_name"; then
+                        _log WARN "Timed out waiting for '${cyn}$stack_name${rst}' to tear down; redeploy may fail on lingering networks."
+                    fi
+                    if docker stack deploy -c "$file" "$stack_name"; then
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' bounced (removed and redeployed)."
                     else
                         _log EXIT "Failed to bounce Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
-                    "$csm_cmd" compose -f "$file" down
+                    "$csm_cmd" compose -f "$file" down || true
                     if "$csm_cmd" compose -f "$file" up -d --remove-orphans; then
                         _log PASS "Stack '${cyn}$stack_name${rst}' bounced."
                     else
@@ -1155,7 +1186,7 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if docker stack deploy -c "$file" --resolve-image=always "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy -c "$file" --resolve-image=always "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' updated."
                     else
                         _log EXIT "Failed to update Swarm stack '${cyn}$stack_name${rst}'."
