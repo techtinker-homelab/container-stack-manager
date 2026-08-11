@@ -1847,6 +1847,7 @@ _migrate_csm() {
     _verify_ownership
     _write_conf "$csm_user_conf"
     _setup_symlinks
+    _ensure_user_path
 
     # Re-own only CSM's management dirs (never stack data); runs last so _write_conf/_setup_symlinks can't re-root-own their output.
     if [[ "$dry_run" != 1 ]]; then
@@ -1871,6 +1872,7 @@ _migrate_csm() {
         _log INFO "DRY-RUN: no changes made."
     else
         _log PASS "Migration complete: CSM is now a $( [[ "$system_mode" == 1 ]] && echo system || echo user ) install at ${CSM_DIR}."
+        _log INFO "csm now lives at ${bin_link}. Run 'hash -r' (or start a new shell) so the old path is not reused."
     fi
 
     if [[ "${#stacks[@]}" -gt 0 ]]; then
@@ -1942,6 +1944,7 @@ _update_csm() {
         ln -snf "${csm_dir}" "$csm_link"
     fi
     _link_sm
+    _ensure_user_path
 
     # Bump CSM_VERSION only if csm.sh was actually replaced, then persist config.
     if [[ -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then
