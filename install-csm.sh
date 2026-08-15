@@ -528,6 +528,15 @@ _vars_setup() {
         _log STEP "No ${CSM_CONF_FILE} found, using defaults"
     fi
 
+    # An existing runtime group's GID is a property of the host, so it wins over
+    # whatever user.conf carries.
+    local _live_gid
+    _live_gid="$(_live_group_gid "${csm_group:-}")"
+    if [[ -n "$_live_gid" && "$_live_gid" != "${CSM_GID:-}" ]]; then
+        _log STEP "Correcting CSM_GID ${CSM_GID:-unset} -> ${_live_gid} from the existing '${csm_group}' group"
+        CSM_GID="$_live_gid"
+    fi
+
     # CLI-forced tier (--system/--user) always wins over user.conf.
     if [[ -z "$system_mode_forced" ]] && [[ "${CSM_SYSTEM_INSTALL:-0}" == 1 ]]; then
         system_mode=1
@@ -782,6 +791,16 @@ _get_perms() {
 # =============================================================================
 # CONTAINER RUNTIME DETECTION / INSTALLATION
 # =============================================================================
+
+# Prints an existing group's GID, or nothing when the group is absent.
+_live_group_gid() {
+    local grp="${1:-}"
+    [[ -n "$grp" ]] || return 0
+    case $os_type in
+        Darwin|*BSD) dscl . -read /Groups/"$grp" PrimaryGroupID 2>/dev/null | awk '{print $2}' ;;
+        *)           getent group "$grp" 2>/dev/null | cut -d: -f3 ;;
+    esac
+}
 
 _detect_group() {
     curr_runtime="$1"
@@ -1088,12 +1107,22 @@ _check_service() {
 # DOCKER USER / GROUP  (UID/GID 2000, Docker only)
 # =============================================================================
 
+# Creating the runtime group is a system-tier concern; membership in it is needed
+# at both tiers to reach the runtime socket, so only creation is gated.
 _create_group() {
-    if [[ "${system_mode:-0}" == 0 ]]; then
-        _log STEP "_create_group: skipped for user install"
-        return 0
+    if [[ "${system_mode:-0}" == 1 ]]; then
+        _create_runtime_group
+    else
+        _log STEP "_create_group: group creation skipped for user install"
+        local _live_gid
+        _live_gid="$(_live_group_gid "$csm_group")"
+        [[ -n "$_live_gid" ]] && csm_gid="$_live_gid"
     fi
-    _log STEP "_create_group: checking if group '$csm_group' (GID ${csm_gid}) exists..."
+    _sync_group_membership
+}
+
+_create_runtime_group() {
+    _log STEP "_create_runtime_group: checking if group '$csm_group' (GID ${csm_gid}) exists..."
 
     if [[ -z "${csm_gid}" ]]; then
         _log EXIT "Group ID not set; set CSM_GID and rerun installer."
@@ -1127,19 +1156,34 @@ _create_group() {
             *) _die "Unsupported OS: $os_type" ;;
         esac
     fi
-    _log STEP "_create_group: resolved csm_gid=$csm_gid"
+    _log STEP "_create_runtime_group: resolved csm_gid=$csm_gid"
+}
+
+# Adds the invoking user to the runtime group so they can reach the runtime socket.
+_sync_group_membership() {
+    if [[ -z "$(_live_group_gid "$csm_group")" ]]; then
+        _log STEP "_sync_group_membership: group '$csm_group' does not exist; nothing to join"
+        return 0
+    fi
 
     local current_user="${SUDO_USER:-$(id -un)}"
-    _log STEP "_create_group: checking if user '$current_user' is in group '$csm_group'..."
-    if ! groups "$current_user" 2>/dev/null | grep -qw "$csm_group"; then
+    _log STEP "_sync_group_membership: checking if user '$current_user' is in group '$csm_group'..."
+    if ! id -nG "$current_user" 2>/dev/null | tr ' ' '\n' | grep -qxF "$csm_group"; then
         _log WARN "User '$current_user' is not in the '$csm_group' group."
         _confirm_yes "Add '$current_user' to '$csm_group'?" && {
             if [[ "$dry_run" == 1 ]]; then
                 _log INFO "Would add user '$current_user' to group '$csm_group'"
             else
-                _log STEP "_create_group: running gpasswd -a $current_user $csm_group"
-                $var_sudo gpasswd -a "$current_user" "$csm_group"
-                _log INFO "User added to $csm_group group. Log out and back in for this to take effect."
+                _log STEP "_sync_group_membership: running gpasswd -a $current_user $csm_group"
+                if [[ "$running_as_root" == false && -z "$var_sudo" ]]; then
+                    _log WARN "Adding '$current_user' to '$csm_group' needs root; no sudo available."
+                    _log INFO "  gpasswd -a ${current_user} ${csm_group}"
+                elif $var_sudo gpasswd -a "$current_user" "$csm_group"; then
+                    _log PASS "Added '$current_user' to '$csm_group'. Log out and back in for this to take effect."
+                else
+                    _log WARN "Failed to add '$current_user' to '$csm_group'. Add it manually:"
+                    _log INFO "  sudo gpasswd -a ${current_user} ${csm_group}"
+                fi
             fi
         }
     else
