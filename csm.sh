@@ -881,6 +881,55 @@ stack_edit() {
     "${EDITOR:-vi}" "$file"
 }
 
+# Reports why a backup failed: tar's own message, then the conditions that
+# usually explain it (space, destination writability, unreadable source files).
+_backup_diagnose() {
+    local rc="$1" err_file="$2" src_dir="$3" dest_dir="$4"
+
+    case "$rc" in
+        1) _log WARN "tar exit 1: some files changed while being read (the stack is running)." ;;
+        2) _log WARN "tar exit 2: fatal error, the archive is incomplete." ;;
+        *) _log WARN "tar exit ${rc}." ;;
+    esac
+
+    if [[ -s "$err_file" ]]; then
+        _log INFO "tar reported:"
+        local line shown=0
+        while IFS= read -r line && [[ "$shown" -lt 10 ]]; do
+            printf '        %s\n' "$line"
+            shown=$((shown + 1))
+        done < "$err_file"
+        local total extra
+        total="$(wc -l < "$err_file" 2>/dev/null || echo 0)"
+        extra=$((total - shown))
+        if [[ "$extra" -gt 0 ]]; then
+            printf '        ... %s more line(s)\n' "$extra"
+        fi
+    else
+        _log INFO "tar produced no error output."
+    fi
+
+    # du and find exit non-zero on the very paths being diagnosed, so ignore status.
+    local src_size avail
+    src_size="$(du -sh "$src_dir" 2>/dev/null | cut -f1)" || true
+    avail="$(df -h "$dest_dir" 2>/dev/null | awk 'NR==2 {print $4}')" || true
+    _log INFO "Source ${src_dir} is ${src_size:-unknown}; ${avail:-unknown} free on ${dest_dir}."
+
+    [[ -w "$dest_dir" ]] || _log WARN "No write permission on ${dest_dir} (running as $(id -un))."
+
+    local unreadable
+    unreadable="$(find "$src_dir" ! -readable -print 2>/dev/null | wc -l)" || true
+    if [[ "${unreadable:-0}" -gt 0 ]]; then
+        _log WARN "${unreadable} unreadable path(s) under ${src_dir}; container-owned files need sudo."
+        find "$src_dir" ! -readable -print 2>/dev/null | head -n 5 | while IFS= read -r line; do
+            printf '        %s\n' "$line"
+        done || true
+    fi
+
+    # Diagnostics must never decide the caller's exit status.
+    return 0
+}
+
 stack_backup() {
     if [[ -z "${1:-}" ]]; then
         if ! _confirm_yes "No stack specified. Back up ${mgn}ALL${ylw} stacks in ${csm_dir}?"; then
@@ -904,11 +953,29 @@ stack_backup() {
     backup_dir="${csm_backups}/${stack_name}"
     backup_file="${backup_dir}/${stack_name}_${ts}.tar.gz"
 
-    mkdir -p "$backup_dir"
-    if tar -czf "$backup_file" -C "$csm_dir" "$stack_name" 2>/dev/null; then
-        _log PASS "Backup created: ${ylw}$backup_file${rst}"
+    if ! mkdir -p "$backup_dir" 2>/dev/null; then
+        _log FAIL "Cannot create backup directory: ${ylw}${backup_dir}${rst}"
+        [[ -w "$csm_backups" ]] || _log WARN "No write permission on ${csm_backups} (running as $(id -un))."
+        return 1
+    fi
+
+    local tar_err tar_rc=0
+    tar_err="$(mktemp)"
+    tar -czf "$backup_file" -C "$csm_dir" "$stack_name" 2>"$tar_err" || tar_rc=$?
+
+    if [[ "$tar_rc" -eq 0 ]]; then
+        _log PASS "Backup created: ${ylw}$backup_file${rst} ($(du -h "$backup_file" 2>/dev/null | cut -f1))"
+        rm -f "$tar_err"
     else
         _log FAIL "Backup failed: ${ylw}$backup_file${rst}"
+        _backup_diagnose "$tar_rc" "$tar_err" "${stack_dir}" "$backup_dir"
+        rm -f "$tar_err"
+        # An exit-1 archive is written but inconsistent; a fatal one is not usable.
+        if [[ "$tar_rc" -eq 1 ]]; then
+            _log INFO "Incomplete archive kept at ${backup_file} for inspection."
+        else
+            rm -f "$backup_file"
+        fi
         return 1
     fi
 
