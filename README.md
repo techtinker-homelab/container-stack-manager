@@ -241,7 +241,7 @@ Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-r
 | `--force` | Skip confirmation prompts, for any command |
 | `--debug` | Show verbose step-by-step logging, for any command |
 
-**Notes:** Every command accepts its 2-letter code, bare long-form word, and `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are all the same command). Single-letter short flags (`-b -c -d -e -g -i -l -m -n -p -r -t -u`) work too, but never combine with each other (each command does one thing at a time). `-v`/`-h`/`-a` are unrelated pre-existing flags and keep their current meaning. `--dry-run`/`--force`/`--debug` remain `--long-form`-only (no bare word, so a stack literally named "force" or "debug" is never mistaken for the modifier). A single bare letter with no dash (e.g. `c` instead of `-c`) is still not recognized.
+**Notes:** Every command accepts its 2-letter code, bare long-form word, and `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are all the same command). Single-letter short flags (`-b -c -d -e -g -i -l -m -n -p -r -s -t -u`) work too, but never combine with each other (each command does one thing at a time). `-v`/`-h`/`-a` are unrelated pre-existing flags and keep their current meaning. `--dry-run`/`--force`/`--debug` remain `--long-form`-only (no bare word, so a stack literally named "force" or "debug" is never mistaken for the modifier). A single bare letter with no dash (e.g. `c` instead of `-c`) is still not recognized.
 
 ---
 
