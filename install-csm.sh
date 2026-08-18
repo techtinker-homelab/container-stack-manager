@@ -966,9 +966,10 @@ _install_runtime_one() {
             # Interactive: offer a review of exactly what will run as root.
             if [[ "$forced_mode" != 1 && -t 0 ]]; then
                 if _confirm_no "Review the downloaded Docker install script before running it as root?"; then
-                    "${PAGER:-less}" "$docker_script" || cat "$docker_script"
+                    "${PAGER:-less}" "$docker_script" || cat "$docker_script" || true
                 fi
-                if ! _confirm_yes "Run the verified get.docker.com script now (as root)?"; then
+                # Default-no on the root-exec prompt: a habitual Enter aborts rather than runs.
+                if ! _confirm_no "Run the verified get.docker.com script now (as root)?"; then
                     rm -f "$docker_script"; _log WARN "Docker installation declined."; return 1
                 fi
             fi
