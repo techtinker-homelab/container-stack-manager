@@ -20,7 +20,7 @@ set -euo pipefail
 
 # Enforce Bash; define script path/file on first run
 if [[ -n "${BASH_VERSION:-}" ]]; then
-    script_path="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" || "${BASH_SOURCE}")")" && pwd)"
+    script_path="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" || echo "${BASH_SOURCE[0]}")")" && pwd)"
     script_file="$(basename "${BASH_SOURCE[0]}")"
     readonly script_path script_file
 else
