@@ -275,9 +275,9 @@ can scaffold a new stack from a known-good starting point instead of the bare
 ```bash
 csm tm list                     # list templates from the manifest (default action)
 csm tm show traefik             # print a template's compose.yml for review
-csm tm fetch traefik            # download it into the local cache (CSM_DIR/.templates/)
+csm tm fetch traefik            # (re)download it into the local cache (CSM_DIR/.templates/)
 csm tm new traefik my_proxy     # create a new stack "my_proxy" from the "traefik" template
-csm tm update                   # refresh the cached manifest
+csm tm update                   # refresh the manifest AND re-download every cached template
 csm tm rm traefik               # remove a cached template
 ```
 

@@ -2120,10 +2120,21 @@ _tmpl_raw_base() {
 
 # Hardened fetch of a single URL to a destination file. Non-zero on any failure (incl. 404).
 # Only ever called with fixed gitlab/codeberg/github hosts derived from _template_url.
+# --proto-redir/--max-redirs keep any forge open-redirect on https and off other hosts' reach.
 _tmpl_curl() {
     local url="$1" dest="$2"
     _check_cmd curl || _log EXIT "curl is required for template operations but was not found."
-    curl --proto '=https' --tlsv1.2 -fsSL --max-time 20 "$url" -o "$dest" 2>/dev/null
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 3 \
+        -fsSL --max-time 20 "$url" -o "$dest" 2>/dev/null
+}
+
+# True if a fetched file looks like an HTML/XML error or captive-portal page rather
+# than a manifest or compose file (neither of which ever begins with '<').
+_tmpl_looks_like_html() {
+    local f="$1" first
+    IFS= read -r first < "$f" 2>/dev/null || return 1
+    first="${first#"${first%%[![:space:]]*}"}"          # ltrim
+    [[ "$first" == '<'* ]]
 }
 
 # Refreshes the manifest cache from remote; falls back to an existing cache offline.
@@ -2133,8 +2144,11 @@ _tmpl_sync_manifest() {
     cache="${csm_templates}/.manifest"
     base="$(_tmpl_raw_base)" || { _log WARN "Could not derive the template source URL."; return 1; }
     mkdir -p "$csm_templates" 2>/dev/null || true
-    tmp="$(mktemp)" || return 1
-    if _tmpl_curl "${base}/manifest" "$tmp" && [[ -s "$tmp" ]]; then
+    # Temp inside the cache dir so the replace is an atomic same-fs rename that also
+    # inherits the setgid group on system installs.
+    tmp="$(mktemp "${csm_templates}/.manifest.XXXXXX")" || return 1
+    if _tmpl_curl "${base}/manifest" "$tmp" && [[ -s "$tmp" ]] && ! _tmpl_looks_like_html "$tmp"; then
+        chmod "$mode_conf" "$tmp" 2>/dev/null || true    # group-readable, not mktemp's 0600
         mv -f "$tmp" "$cache" 2>/dev/null || { rm -f "$tmp"; return 1; }
         printf '%s\n' "$cache"
         return 0
@@ -2166,15 +2180,20 @@ _tmpl_parse_manifest() {
         fi
         scope="${scope//[[:space:]]/}"
         [[ -n "$scope" ]] || scope="any"
+        # Strip C0 control chars (TAB, ESC, CR, ...) so a crafted description can't
+        # inject ANSI escapes or shift the tabular columns downstream.
+        desc="$(printf '%s' "$desc" | tr -d '\000-\037')"
         desc="${desc#"${desc%%[![:space:]]*}"}"          # ltrim
         printf '%s\t%s\t%s\n' "$name" "$scope" "$desc"
     done < "$mf"
 }
 
 # Downloads a template into the local cache ($CSM_TEMPLATES/<name>/). compose.yml is
-# required; .env and README.md are optional. Echoes the cache dir; EXITs on failure.
+# required; .env and README.md are optional. Echoes the cache dir on success. Returns
+# non-zero (with a WARN) when the template can't be fetched, so callers in a refresh
+# loop aren't killed; genuinely fatal environment errors still _log EXIT.
 _tmpl_fetch() {
-    local name="$1" base dir tmp f got=0
+    local name="$1" base dir tmp f
     _require_name "$name" >/dev/null      # validates or EXITs (blocks '/', '..', metachars)
     base="$(_tmpl_raw_base)" || _log EXIT "Could not derive the template source URL."
     dir="${csm_templates}/${name}"
@@ -2185,18 +2204,21 @@ _tmpl_fetch() {
         return 0
     fi
 
-    mkdir -p "$dir" || _log EXIT "Cannot create template cache dir: ${ylw}${dir}${rst}"
-
-    tmp="$(mktemp)" || _log EXIT "mktemp failed while fetching template."
-    if _tmpl_curl "${base}/${name}/compose.yml" "$tmp" && [[ -s "$tmp" ]]; then
-        install -m "$mode_conf" "$tmp" "${dir}/compose.yml"
-        got=1
+    mkdir -p "$csm_templates" 2>/dev/null || true
+    # Download the required compose.yml first; only create the cache dir once it
+    # succeeds, so a missing template never leaves an empty <name>/ dir behind.
+    tmp="$(mktemp "${csm_templates}/.fetch.XXXXXX")" || _log EXIT "mktemp failed while fetching template."
+    if ! { _tmpl_curl "${base}/${name}/compose.yml" "$tmp" && [[ -s "$tmp" ]] && ! _tmpl_looks_like_html "$tmp"; }; then
+        rm -f "$tmp"
+        _log WARN "Template '${cyn}${name}${rst}' not found at ${CSM_TEMPLATE_SOURCE:-gitlab} (no valid compose.yml)."
+        return 1
     fi
+    mkdir -p "$dir" || { rm -f "$tmp"; _log EXIT "Cannot create template cache dir: ${ylw}${dir}${rst}"; }
+    install -m "$mode_conf" "$tmp" "${dir}/compose.yml"
     rm -f "$tmp"
-    [[ "$got" == 1 ]] || _log EXIT "Template '${cyn}${name}${rst}' not found at ${CSM_TEMPLATE_SOURCE:-gitlab} (no compose.yml)."
 
     for f in .env README.md; do
-        tmp="$(mktemp)" || continue
+        tmp="$(mktemp "${csm_templates}/.fetch.XXXXXX")" || continue
         if _tmpl_curl "${base}/${name}/${f}" "$tmp" && [[ -s "$tmp" ]]; then
             install -m "$mode_conf" "$tmp" "${dir}/${f}"
             _log STEP "_tmpl_fetch: fetched optional ${name}/${f}"
@@ -2263,8 +2285,11 @@ manage_template() {
             local tname="${1:-}"
             [[ -n "$tname" ]] || _log EXIT "Usage: csm tm fetch <template>"
             local d
-            d="$(_tmpl_fetch "$tname")"
-            _log PASS "Template '${cyn}${tname}${rst}' cached at ${ylw}${d}${rst}"
+            if d="$(_tmpl_fetch "$tname")"; then
+                _log PASS "Template '${cyn}${tname}${rst}' cached at ${ylw}${d}${rst}"
+            else
+                _log EXIT "Could not fetch template '${cyn}${tname}${rst}'."
+            fi
             ;;
         -n|--new|new|apply|run)
             local tname="${1:-}" sname="${2:-}"
@@ -2280,11 +2305,22 @@ manage_template() {
             ;;
         -u|--update|update|refresh)
             local mf
-            if mf="$(_tmpl_sync_manifest)"; then
-                _log PASS "Template manifest refreshed (${ylw}${mf}${rst})."
-            else
+            if ! mf="$(_tmpl_sync_manifest)"; then
                 _log EXIT "Could not refresh the template manifest from ${CSM_TEMPLATE_SOURCE:-gitlab}."
             fi
+            _log PASS "Template manifest refreshed (${ylw}${mf}${rst})."
+            # Best-effort refresh of already-cached template bodies (per-template failures warn, not fatal).
+            local d n refreshed=0
+            while IFS= read -r -d '' d; do
+                n="$(basename "$d")"
+                [[ -f "${d}/compose.yml" ]] || continue
+                if [[ "${dry_run:-0}" == "1" ]]; then
+                    _log INFO "Would re-fetch cached template '${n}'"
+                elif _tmpl_fetch "$n" >/dev/null; then
+                    refreshed=$((refreshed + 1))
+                fi
+            done < <(_list_stack_dirs "$csm_templates" 2>/dev/null)
+            (( refreshed > 0 )) && _log PASS "Re-fetched ${refreshed} cached template(s)."
             ;;
         -r|--remove|remove|rm|delete)
             local tname="${1:-}"
