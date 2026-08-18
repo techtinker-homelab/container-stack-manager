@@ -313,8 +313,12 @@ _parse_value() {
 
 # Parses KEY=VALUE from user.conf without sourcing it; only allowlisted CSM_* keys are honored.
 _load_conf() {
-    local conf_file="$1" line key value a ok
+    local conf_file="$1" line key value a ok _dq _sq
     [[ -f "$conf_file" ]] || return 0
+    # Match a KEY="value" written by _write_conf, allowing backslash-escaped
+    # chars inside; the single-quoted form is a legacy/hand-written fallback.
+    _dq='^[[:space:]]*"((\\.|[^"\\])*)"[[:space:]]*(#.*)?$'
+    _sq="^[[:space:]]*'([^']*)'[[:space:]]*(#.*)?\$"
     local allowed=(
         CSM_VERSION CSM_REPO_PATH CSM_SYSTEM_INSTALL CSM_RUNTIME
         CSM_GID CSM_UID CSM_DIR CSM_BACKUPS CSM_CONFIGS CSM_SECRETS CSM_TEMPLATES
@@ -346,8 +350,13 @@ _load_conf() {
             _log STEP "_load_conf: ${key} is set in the environment; keeping env value over ${conf_file}"
             continue
         fi
-        if [[ "$value" =~ ^[[:space:]]*\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
-            || [[ "$value" =~ ^[[:space:]]*\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+        if [[ "$value" =~ $_dq ]]; then
+            value="${BASH_REMATCH[1]}"
+            value="${value//\\\"/\"}"                          # \" -> "
+            value="${value//\\\$/\$}"                          # \$ -> $
+            value="${value//\\\`/\`}"                          # \` -> `
+            value="${value//\\\\/\\}"                          # \\ -> \  (must be last)
+        elif [[ "$value" =~ $_sq ]]; then
             value="${BASH_REMATCH[1]}"
         else
             value="${value#"${value%%[![:space:]]*}"}"
