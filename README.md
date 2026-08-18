@@ -83,7 +83,7 @@ $HOME/stacks/  (user)  or  /srv/stacks/        (system)   ← CSM root directory
 │   ├── appdata/                 ← Container config and data directories
 │   ├── certs/                   ← Certificate files if used by the container (conditional)
 │   └── compose.yml              ← Stack containers configuration
-└── .templates/                  ← Pre-configured stack templates (feature still in development)
+└── .templates/                  ← Locally cached app-stack templates (see `csm templates`)
 ```
 
 ---
@@ -184,7 +184,7 @@ it, so prefer the default in scripts and cron.
 | `lg <stack> [n]` | `logs`, `-g`, `--logs` | Follow logs (default: last 50 lines) |
 | `ls [flags]` | `list`, `-l`, `--list` | List all stacks (default: no ports); add `p`/`ports` to show ports, `no-unmanaged` to skip unmanaged-project detection |
 | `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `a`/`all` for every container regardless of status (flat), or `s`/`stacks` for a per-stack Swarm breakdown (running only) |
-| `tm [action]` | `template`, `-t`, `--template` | Template management (**not yet implemented**) |
+| `tm [action]` | `template`, `-t`, `--template` | Manage app-stack templates: `list` (default), `show <t>`, `fetch <t>`, `new <t> <stack>`, `update`, `rm <t>` — see [Templates](#templates) |
 | `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default) |
 
 ### Configuration
@@ -266,6 +266,57 @@ Suggestion: add the above line to your `.bashrc`/`.zshrc` or `.profile` so these
 
 ---
 
+## Templates
+
+`csm templates` pulls ready-made compose stacks from a remote repository so you
+can scaffold a new stack from a known-good starting point instead of the bare
+`traefik/whoami` example.
+
+```bash
+csm tm list                     # list templates from the manifest (default action)
+csm tm show traefik             # print a template's compose.yml for review
+csm tm fetch traefik            # download it into the local cache (CSM_DIR/.templates/)
+csm tm new traefik my_proxy     # create a new stack "my_proxy" from the "traefik" template
+csm tm update                   # refresh the cached manifest
+csm tm rm traefik               # remove a cached template
+```
+
+`new` fetches the template on demand if it isn't already cached, copies its
+`compose.yml` (and optional `.env`) into a fresh stack directory, substitutes
+the `CSM_NETWORK_PLACEHOLDER` token with your edge network, drops the scope
+marker, and applies the standard permissions — exactly like `csm create`, but
+starting from the template instead of the built-in scaffold. **Always review a
+fetched `compose.yml` before deploying it.**
+
+### Where templates come from
+
+The source repository is derived entirely from the `CSM_TEMPLATE_*` primitives
+in `user.conf` (`CSM_TEMPLATE_SOURCE`, `CSM_TEMPLATE_BRANCH`,
+`CSM_TEMPLATE_REPO_NAME`, and the per-forge `CSM_TEMPLATE_*_OWNER`) — CSM builds
+the actual URLs in code, so no full URL is ever stored in (or sourced from) the
+config. Fetches use HTTPS-only, TLS-pinned `curl` against the fixed
+gitlab.com / codeberg.org / github forge hosts.
+
+### Repository layout the manifest expects
+
+```
+<templates repo>/
+├── manifest                    ← index, one template per line
+├── traefik/
+│   ├── compose.yml             ← required
+│   ├── .env                    ← optional
+│   └── README.md               ← optional
+└── whoami/
+    └── compose.yml
+```
+
+Each `manifest` line is `name[|scope[|description]]`; blank lines and `#`
+comments are ignored. Template names are held to the same strict allowlist as
+stack names (`^[A-Za-z0-9][A-Za-z0-9_.-]*$`), so a manifest entry that tries
+path traversal or shell metacharacters is skipped rather than fetched.
+
+---
+
 ## Scope Detection
 
 CSM automatically determines whether a stack runs as **Docker Swarm** or **local compose** (Docker Compose / Podman Compose):
@@ -323,7 +374,7 @@ Edit the primary file with `csm config edit`, or manually edit `CSM_DIR/.configs
 | `CSM_YML_LOCAL` | `local.yml` | Local compose scaffold filename |
 | `CSM_YML_SWARM` | `swarm.yml` | Swarm compose scaffold filename |
 | `CSM_CONF_FILE` | `user.conf` | User config filename |
-| `CSM_TEMPLATE_SOURCE` | `gitlab` | Source for the (not yet implemented) templates feature: `gitlab`\|`codeberg`\|`github` |
+| `CSM_TEMPLATE_SOURCE` | `gitlab` | Source for the templates feature: `gitlab`\|`codeberg`\|`github` |
 | `CSM_TEMPLATE_BRANCH` | `main` | Branch/ref for template fetches |
 | `CSM_TEMPLATE_REPO_NAME` | `csm_templates` | Template repository name |
 | `CSM_TEMPLATE_UPDATE_INTERVAL` | 7 | Reserved for future use — not yet applied |

@@ -767,14 +767,26 @@ _detect_scope() {
 # STACK LIFECYCLE (public)
 # =============================================================================
 
-# Creates one stack from the scope's template. Returns non-zero when the stack
-# already exists so a multi-name run keeps going.
+# Creates one stack from the scope's template, or from a named app-stack
+# template when $3 is set. Returns non-zero when the stack already exists so a
+# multi-name run keeps going.
 _create_one_stack() {
-    local stack_name="$1" target_scope="$2"
+    local stack_name="$1" target_scope="$2" template_name="${3:-}"
     local stack_dir temp_compose temp_env
     stack_dir="$(_get_stack_dir "$stack_name")"
-    temp_compose="$csm_configs/${target_scope}.yml"
-    temp_env="$csm_configs/${target_scope}.env"
+
+    if [[ -n "$template_name" ]]; then
+        # Scaffold from a fetched template instead of the built-in scope scaffold.
+        local _tdir
+        _tdir="$(_tmpl_ensure_cached "$template_name")" \
+            || _log EXIT "Could not obtain template '${cyn}${template_name}${rst}'."
+        temp_compose="${_tdir}/compose.yml"
+        temp_env="${_tdir}/.env"
+        _log STEP "stack_create: using template '${template_name}' from ${_tdir}"
+    else
+        temp_compose="$csm_configs/${target_scope}.yml"
+        temp_env="$csm_configs/${target_scope}.env"
+    fi
 
     _log STEP "stack_create: name=$stack_name, dir=$stack_dir, scope=$target_scope"
     if [[ -d "$stack_dir" ]]; then
@@ -810,7 +822,11 @@ _create_one_stack() {
         sed -i.bak "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"
         rm -f "$stack_dir/compose.yml.bak"
 
-        _log INFO "compose.yml was scaffolded from the default ${target_scope}.yml template (currently a 'traefik/whoami' example) — review and edit ${ylw}$stack_dir/compose.yml${rst} before deploying."
+        if [[ -n "$template_name" ]]; then
+            _log INFO "compose.yml was scaffolded from template '${cyn}${template_name}${rst}' — review and edit ${ylw}$stack_dir/compose.yml${rst} before deploying."
+        else
+            _log INFO "compose.yml was scaffolded from the default ${target_scope}.yml template (currently a 'traefik/whoami' example) — review and edit ${ylw}$stack_dir/compose.yml${rst} before deploying."
+        fi
     else
         _log WARN "Template not found: ${ylw}$temp_compose${rst}. Falling back to internal boilerplate."
         cat > "${stack_dir}/compose.yml" <<EOF
@@ -2057,7 +2073,7 @@ manage_config() {
 }
 
 # =============================================================================
-# TEMPLATE MANAGEMENT (public, stub)
+# TEMPLATE MANAGEMENT (public)
 # =============================================================================
 
 # Derives a template repository URL from stored primitives (never stored in user.conf directly).
@@ -2095,33 +2111,199 @@ _template_url() {
     esac
 }
 
-manage_template() {
-    _log WARN "The 'templates' command is not yet implemented."
-    _log WARN "When released, it will list available templates from"
-    _log WARN "https://codeberg.com/techtinker/homelab and allow you to"
-    _log WARN "download and run a template to install an app stack."
+# Raw-file base URL for the templates repo (wraps _template_url with the configured source).
+_tmpl_raw_base() {
+    local base
+    base="$(_template_url "${CSM_TEMPLATE_SOURCE:-gitlab}" raw)" || return 1
+    printf '%s' "$base"
+}
 
-    ##TODO: possible start to template management function code
-    # local action="${1:-list}"
-    # shift || true
-    # case "$action" in
-    #     list)
-    #         local tdir="${csm_templates}"
-    #         if [[ ! -d "$tdir" ]]; then log WARN "No templates directory: $tdir"; return 0; fi
-    #         log INFO "Available templates:"
-    #         find "$tdir" -mindepth 1 -maxdepth 1 -type d | sort | \
-    #             while IFS= read -r t; do
-    #                 printf "  %s%s%s\n" "${cyn}" "$(basename "$t")" "${rst}"
-    #             done
-    #         ;;
-    #     add|remove|update)
-    #         log WARN "template $action: not yet implemented."
-    #         ;;
-    #     *)
-    #         log FAIL "Unknown template action: $action  (use: list | add | remove | update)"
-    #         return 1
-    #         ;;
-    # esac
+# Hardened fetch of a single URL to a destination file. Non-zero on any failure (incl. 404).
+# Only ever called with fixed gitlab/codeberg/github hosts derived from _template_url.
+_tmpl_curl() {
+    local url="$1" dest="$2"
+    _check_cmd curl || _log EXIT "curl is required for template operations but was not found."
+    curl --proto '=https' --tlsv1.2 -fsSL --max-time 20 "$url" -o "$dest" 2>/dev/null
+}
+
+# Refreshes the manifest cache from remote; falls back to an existing cache offline.
+# Echoes the cache file path on success; non-zero when neither remote nor cache is available.
+_tmpl_sync_manifest() {
+    local base cache tmp
+    cache="${csm_templates}/.manifest"
+    base="$(_tmpl_raw_base)" || { _log WARN "Could not derive the template source URL."; return 1; }
+    mkdir -p "$csm_templates" 2>/dev/null || true
+    tmp="$(mktemp)" || return 1
+    if _tmpl_curl "${base}/manifest" "$tmp" && [[ -s "$tmp" ]]; then
+        mv -f "$tmp" "$cache" 2>/dev/null || { rm -f "$tmp"; return 1; }
+        printf '%s\n' "$cache"
+        return 0
+    fi
+    rm -f "$tmp"
+    if [[ -f "$cache" ]]; then
+        _log WARN "Using the cached template manifest (could not reach ${CSM_TEMPLATE_SOURCE:-gitlab})."
+        printf '%s\n' "$cache"
+        return 0
+    fi
+    return 1
+}
+
+# Emits validated "name<TAB>scope<TAB>description" rows from a manifest file.
+# Manifest lines are  name[|scope[|description]] ; '#' comments and blanks are skipped.
+# Names that fail the stack-name allowlist are skipped with a warning (traversal guard).
+_tmpl_parse_manifest() {
+    local mf="$1" line name scope desc
+    [[ -f "$mf" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        IFS='|' read -r name scope desc <<< "$line"
+        name="${name#"${name%%[![:space:]]*}"}"          # ltrim (ends only, so an
+        name="${name%"${name##*[![:space:]]}"}"          # internal space -> rejected)
+        if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+            _log WARN "Skipping invalid template name in manifest: '${name}'"
+            continue
+        fi
+        scope="${scope//[[:space:]]/}"
+        [[ -n "$scope" ]] || scope="any"
+        desc="${desc#"${desc%%[![:space:]]*}"}"          # ltrim
+        printf '%s\t%s\t%s\n' "$name" "$scope" "$desc"
+    done < "$mf"
+}
+
+# Downloads a template into the local cache ($CSM_TEMPLATES/<name>/). compose.yml is
+# required; .env and README.md are optional. Echoes the cache dir; EXITs on failure.
+_tmpl_fetch() {
+    local name="$1" base dir tmp f got=0
+    _require_name "$name" >/dev/null      # validates or EXITs (blocks '/', '..', metachars)
+    base="$(_tmpl_raw_base)" || _log EXIT "Could not derive the template source URL."
+    dir="${csm_templates}/${name}"
+
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would fetch template '${name}' from ${base}/${name}/ into ${dir}"
+        printf '%s\n' "$dir"
+        return 0
+    fi
+
+    mkdir -p "$dir" || _log EXIT "Cannot create template cache dir: ${ylw}${dir}${rst}"
+
+    tmp="$(mktemp)" || _log EXIT "mktemp failed while fetching template."
+    if _tmpl_curl "${base}/${name}/compose.yml" "$tmp" && [[ -s "$tmp" ]]; then
+        install -m "$mode_conf" "$tmp" "${dir}/compose.yml"
+        got=1
+    fi
+    rm -f "$tmp"
+    [[ "$got" == 1 ]] || _log EXIT "Template '${cyn}${name}${rst}' not found at ${CSM_TEMPLATE_SOURCE:-gitlab} (no compose.yml)."
+
+    for f in .env README.md; do
+        tmp="$(mktemp)" || continue
+        if _tmpl_curl "${base}/${name}/${f}" "$tmp" && [[ -s "$tmp" ]]; then
+            install -m "$mode_conf" "$tmp" "${dir}/${f}"
+            _log STEP "_tmpl_fetch: fetched optional ${name}/${f}"
+        fi
+        rm -f "$tmp"
+    done
+
+    printf '%s\n' "$dir"
+}
+
+# Echoes the cache dir for a template, fetching it first if not already cached.
+_tmpl_ensure_cached() {
+    local name="$1" dir
+    _require_name "$name" >/dev/null
+    dir="${csm_templates}/${name}"
+    if [[ -f "${dir}/compose.yml" ]]; then
+        _log STEP "_tmpl_ensure_cached: using cached ${dir}"
+        printf '%s\n' "$dir"
+        return 0
+    fi
+    _tmpl_fetch "$name"
+}
+
+manage_template() {
+    local action="${1:-list}"
+    shift || true
+    _log STEP "manage_template: action=$action"
+
+    case "$action" in
+        -l|--list|list|ls|"")
+            local mf
+            if ! mf="$(_tmpl_sync_manifest)"; then
+                _log EXIT "Could not fetch the template manifest from ${CSM_TEMPLATE_SOURCE:-gitlab} and no local cache exists. Check connectivity, or the CSM_TEMPLATE_* settings in ${ylw}user.conf${rst}."
+            fi
+            local data="" name scope desc cached
+            while IFS=$'\t' read -r name scope desc; do
+                cached="no"
+                [[ -f "${csm_templates}/${name}/compose.yml" ]] && cached="yes"
+                data+="${name}"$'\t'"${scope}"$'\t'"${cached}"$'\t'"${desc}"$'\n'
+            done < <(_tmpl_parse_manifest "$mf")
+            if [[ -n "$data" ]]; then
+                printf '%s' "$data" | _format_tabular_data "TEMPLATE"$'\t'"SCOPE"$'\t'"CACHED"$'\t'"DESCRIPTION"
+            else
+                _log INFO "No templates are listed in the manifest."
+            fi
+            ;;
+        -s|--show|show|cat)
+            local tname="${1:-}"
+            [[ -n "$tname" ]] || _log EXIT "Usage: csm tm show <template>"
+            _require_name "$tname" >/dev/null
+            local base tmp
+            base="$(_tmpl_raw_base)" || _log EXIT "Could not derive the template source URL."
+            tmp="$(mktemp)" || _log EXIT "mktemp failed."
+            if _tmpl_curl "${base}/${tname}/compose.yml" "$tmp" && [[ -s "$tmp" ]]; then
+                _log INFO "compose.yml for template '${cyn}${tname}${rst}' (review before deploying):"
+                cat "$tmp"
+            else
+                rm -f "$tmp"
+                _log EXIT "Template '${cyn}${tname}${rst}' not found at ${CSM_TEMPLATE_SOURCE:-gitlab}."
+            fi
+            rm -f "$tmp"
+            ;;
+        -f|--fetch|fetch|get|add|pull)
+            local tname="${1:-}"
+            [[ -n "$tname" ]] || _log EXIT "Usage: csm tm fetch <template>"
+            local d
+            d="$(_tmpl_fetch "$tname")"
+            _log PASS "Template '${cyn}${tname}${rst}' cached at ${ylw}${d}${rst}"
+            ;;
+        -n|--new|new|apply|run)
+            local tname="${1:-}" sname="${2:-}"
+            [[ -n "$tname" && -n "$sname" ]] || _log EXIT "Usage: csm tm new <template> <stackname>"
+            _require_name "$tname" >/dev/null
+            _require_name "$sname" >/dev/null
+            _log INFO "Creating stack '${cyn}${sname}${rst}' from template '${cyn}${tname}${rst}'."
+            local target_scope="local"
+            if _has_swarm_ingress; then
+                target_scope="swarm"
+            fi
+            _create_one_stack "$sname" "$target_scope" "$tname"
+            ;;
+        -u|--update|update|refresh)
+            local mf
+            if mf="$(_tmpl_sync_manifest)"; then
+                _log PASS "Template manifest refreshed (${ylw}${mf}${rst})."
+            else
+                _log EXIT "Could not refresh the template manifest from ${CSM_TEMPLATE_SOURCE:-gitlab}."
+            fi
+            ;;
+        -r|--remove|remove|rm|delete)
+            local tname="${1:-}"
+            [[ -n "$tname" ]] || _log EXIT "Usage: csm tm rm <template>"
+            _require_name "$tname" >/dev/null
+            local d="${csm_templates}/${tname}"
+            [[ -d "$d" ]] || _log EXIT "Template '${cyn}${tname}${rst}' is not cached at ${ylw}${d}${rst}."
+            if [[ "${dry_run:-0}" == "1" ]]; then
+                _log INFO "Would remove cached template dir: ${d}"
+                return 0
+            fi
+            rm -rf "$d" && _log PASS "Removed cached template '${cyn}${tname}${rst}'."
+            ;;
+        *)
+            _log FAIL "Unknown template action: ${mgn}$action${rst}"
+            _log INFO "Usage: csm tm [list | show <t> | fetch <t> | new <t> <stack> | update | rm <t>]"
+            return 1
+            ;;
+    esac
 }
 
 # =============================================================================
@@ -2410,7 +2592,13 @@ ${bld}Information:${rst}
                                                     omit <stack> to list all running containers (flat)
                       [-a|--all]                    No stack: list ALL containers, any status (flat)
                       [-s|--stacks]                 No stack: per-stack Swarm breakdown (running only)
- tm | template  | -t | --template   [action]    Template management (not yet implemented)
+ tm | template  | -t | --template   [action]    Manage app-stack templates from the configured repo
+                      [ list]                   List templates from the manifest (default)
+                      [ show]   <t>             Print a template's compose.yml for review
+                      [ fetch]  <t>             Download a template into the local cache
+                      [ new]    <t> <stack>     Create a new stack scaffolded from template <t>
+                      [ update]                 Refresh the cached template manifest
+                      [ rm]     <t>             Remove a cached template
  nt | net       | -n | --net        [action]    Network information (subcommands)
                       [-h|--host]               Display host networking info
                       [-i|--inspect] <name>     Inspect specific container network
