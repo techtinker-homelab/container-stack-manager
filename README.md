@@ -183,7 +183,7 @@ it, so prefer the default in scripts and cron.
 | `in <stack>` | `inspect`, `-i`, `--inspect` | Inspect + validate stack config |
 | `lg <stack> [n]` | `logs`, `-g`, `--logs` | Follow logs (default: last 50 lines) |
 | `ls [flags]` | `list`, `-l`, `--list` | List all stacks (default: no ports); add `p`/`ports` to show ports, `no-unmanaged` to skip unmanaged-project detection |
-| `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `a`/`all` for every container regardless of status (flat), or `s`/`stacks` for a per-stack Swarm breakdown (running only) |
+| `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `-a`/`--all` for every container regardless of status (flat), or `-s`/`--stacks` for a per-stack Swarm breakdown (running only) |
 | `tm [action]` | `template`, `-t`, `--template` | Template management (**not yet implemented**) |
 | `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default) |
 
