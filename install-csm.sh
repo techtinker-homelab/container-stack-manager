@@ -167,6 +167,21 @@ _list_stack_dirs() {
     find "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
 }
 
+# Prints the SHA-256 of a file using whichever tool is present; empty if none.
+_sha256() {
+    local file="${1:-}"
+    [[ -f "$file" ]] || return 1
+    if _check_cmd sha256sum; then
+        sha256sum "$file" | awk '{print $1}'
+    elif _check_cmd shasum; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    elif _check_cmd openssl; then
+        openssl dgst -sha256 "$file" | awk '{print $NF}'
+    else
+        return 1
+    fi
+}
+
 if [[ "$(id -u)" -eq 0 ]]; then
     var_sudo=""
     running_as_root=true
@@ -899,9 +914,65 @@ _install_runtime_one() {
             local docker_script
             docker_script="$(mktemp /tmp/get-docker.XXXXXX.sh)" \
                 || { _log WARN "Failed to create temp file for Docker installer."; return 1; }
-            if ! curl -fsSL https://get.docker.com -o "$docker_script"; then
+            # --proto/--tlsv1.2 pin the transport; get.docker.com changes over time
+            # so we can't hardcode a hash, but we verify what we got before running it.
+            if ! curl --proto '=https' --tlsv1.2 -fsSL https://get.docker.com -o "$docker_script"; then
                 rm -f "$docker_script"; _log WARN "Failed to download Docker installer."; return 1
             fi
+
+            # Integrity checks before executing anything as root.
+            if [[ ! -s "$docker_script" ]]; then
+                rm -f "$docker_script"; _log WARN "Downloaded Docker installer is empty."; return 1
+            fi
+            local _first_line
+            IFS= read -r _first_line < "$docker_script" || true
+            if [[ "$_first_line" != '#!'* ]]; then
+                rm -f "$docker_script"
+                _log WARN "Downloaded Docker installer does not look like a script (no shebang) — refusing to run it."
+                return 1
+            fi
+            local _shcheck="sh"
+            _check_cmd sh || _shcheck="bash"
+            if ! "$_shcheck" -n "$docker_script" 2>/dev/null; then
+                rm -f "$docker_script"
+                _log WARN "Downloaded Docker installer failed a syntax check — refusing to run it."
+                return 1
+            fi
+
+            local _got_sha
+            _got_sha="$(_sha256 "$docker_script" 2>/dev/null || true)"
+            if [[ -n "${CSM_DOCKER_GET_SHA256:-}" ]]; then
+                # User pinned an expected hash: enforce it (case-insensitive).
+                if [[ -z "$_got_sha" ]]; then
+                    rm -f "$docker_script"
+                    _log WARN "CSM_DOCKER_GET_SHA256 is set but no SHA-256 tool (sha256sum/shasum/openssl) is available to verify."
+                    return 1
+                fi
+                if [[ "${_got_sha,,}" != "${CSM_DOCKER_GET_SHA256,,}" ]]; then
+                    rm -f "$docker_script"
+                    _log FAIL "Docker installer SHA-256 mismatch."
+                    _log INFO "  expected: ${CSM_DOCKER_GET_SHA256,,}"
+                    _log INFO "  got:      ${_got_sha,,}"
+                    return 1
+                fi
+                _log PASS "Docker installer SHA-256 matches CSM_DOCKER_GET_SHA256."
+            elif [[ -n "$_got_sha" ]]; then
+                _log INFO "Docker installer SHA-256: ${_got_sha}"
+                _log INFO "  (pin it via CSM_DOCKER_GET_SHA256 to enforce this exact script on future installs.)"
+            else
+                _log WARN "No SHA-256 tool available; cannot record the installer hash."
+            fi
+
+            # Interactive: offer a review of exactly what will run as root.
+            if [[ "$forced_mode" != 1 && -t 0 ]]; then
+                if _confirm_no "Review the downloaded Docker install script before running it as root?"; then
+                    "${PAGER:-less}" "$docker_script" || cat "$docker_script"
+                fi
+                if ! _confirm_yes "Run the verified get.docker.com script now (as root)?"; then
+                    rm -f "$docker_script"; _log WARN "Docker installation declined."; return 1
+                fi
+            fi
+
             _log STEP "_install_docker: running installer..."
             if ! $var_sudo sh "$docker_script"; then
                 rm -f "$docker_script"; _log WARN "Docker installation failed."; return 1
