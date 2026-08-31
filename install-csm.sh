@@ -530,10 +530,11 @@ _vars_setup() {
 
     # An existing runtime group's GID is a property of the host, so it wins over
     # whatever user.conf carries.
-    local _live_gid
-    _live_gid="$(_live_group_gid "${csm_group:-}")"
+    local _grp _live_gid
+    _grp="${CSM_GROUP:-${csm_group:-${CSM_RUNTIME:-docker}}}"
+    _live_gid="$(_live_group_gid "$_grp")"
     if [[ -n "$_live_gid" && "$_live_gid" != "${CSM_GID:-}" ]]; then
-        _log STEP "Correcting CSM_GID ${CSM_GID:-unset} -> ${_live_gid} from the existing '${csm_group}' group"
+        _log STEP "Correcting CSM_GID ${CSM_GID:-unset} -> ${_live_gid} from the existing '${_grp}' group"
         CSM_GID="$_live_gid"
     fi
 
@@ -797,8 +798,8 @@ _live_group_gid() {
     local grp="${1:-}"
     [[ -n "$grp" ]] || return 0
     case $os_type in
-        Darwin|*BSD) dscl . -read /Groups/"$grp" PrimaryGroupID 2>/dev/null | awk '{print $2}' ;;
-        *)           getent group "$grp" 2>/dev/null | cut -d: -f3 ;;
+        Darwin|*BSD) dscl . -read /Groups/"$grp" PrimaryGroupID 2>/dev/null | awk '{print $2}' || true ;;
+        *)           getent group "$grp" 2>/dev/null | cut -d: -f3 || true ;;
     esac
 }
 
@@ -1116,7 +1117,9 @@ _create_group() {
         _log STEP "_create_group: group creation skipped for user install"
         local _live_gid
         _live_gid="$(_live_group_gid "$csm_group")"
-        [[ -n "$_live_gid" ]] && csm_gid="$_live_gid"
+        if [[ -n "$_live_gid" ]]; then
+            csm_gid="$_live_gid"
+        fi
     fi
     _sync_group_membership
 }
