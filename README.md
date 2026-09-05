@@ -183,7 +183,7 @@ it, so prefer the default in scripts and cron.
 | `in <stack>` | `inspect`, `-i`, `--inspect` | Inspect + validate stack config |
 | `lg <stack> [n]` | `logs`, `-g`, `--logs` | Follow logs (default: last 50 lines) |
 | `ls [flags]` | `list`, `-l`, `--list` | List all stacks (default: no ports); add `p`/`ports` to show ports, `no-unmanaged` to skip unmanaged-project detection |
-| `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `a`/`all` for every container regardless of status (flat), or `s`/`stacks` for a per-stack Swarm breakdown (running only) |
+| `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `-a`/`--all` for every container regardless of status (flat), or `-s`/`--stacks` for a per-stack Swarm breakdown (running only) |
 | `tm [action]` | `template`, `-t`, `--template` | Template management (**not yet implemented**) |
 | `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default) |
 
@@ -241,7 +241,7 @@ Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-r
 | `--force` | Skip confirmation prompts, for any command |
 | `--debug` | Show verbose step-by-step logging, for any command |
 
-**Notes:** Every command accepts its 2-letter code, bare long-form word, and `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are all the same command). Single-letter short flags (`-b -c -d -e -g -i -l -m -n -p -r -t -u`) work too, but never combine with each other (each command does one thing at a time). `-v`/`-h`/`-a` are unrelated pre-existing flags and keep their current meaning. `--dry-run`/`--force`/`--debug` remain `--long-form`-only (no bare word, so a stack literally named "force" or "debug" is never mistaken for the modifier). A single bare letter with no dash (e.g. `c` instead of `-c`) is still not recognized.
+**Notes:** Every command accepts its 2-letter code, bare long-form word, and `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are all the same command). Single-letter short flags (`-b -c -d -e -g -i -l -m -n -p -r -s -t -u`) work too, but never combine with each other (each command does one thing at a time). `-v`/`-h`/`-a` are unrelated pre-existing flags and keep their current meaning. `--dry-run`/`--force`/`--debug` remain `--long-form`-only (no bare word, so a stack literally named "force" or "debug" is never mistaken for the modifier). A single bare letter with no dash (e.g. `c` instead of `-c`) is still not recognized.
 
 ---
 

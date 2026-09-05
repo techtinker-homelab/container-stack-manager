@@ -1358,14 +1358,13 @@ stack_ops() {
 # =============================================================================
 
 secret_dispatch() {
-    local action="${1:-}"
+    local action="${1:-list}"
     shift || true
 
     case "$action" in
-        -c|--create)    secret_create "$@" ;;
-        -n|--new)       secret_create "$@" ;;
-        -l|--list)      secret_list   "$@" ;;
-        -r|--remove)    secret_remove "$@" ;;
+        -c|--create|create|-n|--new|new|nw)    secret_create "$@" ;;
+        -l|--list|list|ls)                     secret_list   "$@" ;;
+        -r|--remove|remove|rm)                 secret_remove "$@" ;;
         *) _log EXIT "Unknown secret action: '${mgn}$action${rst}' (options: create/new, ls (list), rm (remove))" ;;
     esac
 }
@@ -1656,8 +1655,8 @@ stack_list() {
     # Simple flag parsing
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -p | --ports)      show_ports=true ;;
-            --no-unmanaged)    show_unmanaged=false ;;
+            -p | --ports | p | ports)   show_ports=true ;;
+            --no-unmanaged | no-unmanaged)  show_unmanaged=false ;;
             *)                 ;;   # ignore unknown for now
         esac
         shift
@@ -2010,14 +2009,14 @@ net_info() {
     _log STEP "net_info: action=$action"
 
     case "$action" in
-        -h|--host)
+        -h|--host|host)
             printf "Host IP : %s\n" \
                 "$(curl -fsSL ifconfig.me 2>/dev/null || echo 'unavailable')"
             ;;
-        -i|--inspect)
+        -i|--inspect|inspect)
             "$csm_cmd" network inspect "$target"
             ;;
-        -l|-ls|--list|"")
+        -l|-ls|--list|list|"")
             "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
                 | sort \
                 | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
@@ -2039,7 +2038,7 @@ manage_config() {
     shift || true
     _log STEP "manage_config: action=$action"
     case "$action" in
-        -s|--show)
+        -s|--show|show)
             _log INFO "Active configuration:"
             printf "  %-28s = %s\n" \
                 "csm_cmd:"      "${csm_cmd:-<not detected>}" \
@@ -2052,12 +2051,12 @@ manage_config() {
                 "csm_templates:" "$csm_templates"  \
                 "csm_secrets:"   "$csm_secrets"  \
             ;;
-        -e|--edit)
+        -e|--edit|edit)
             local ucfg="${csm_configs}/user.conf"
             if [[ ! -f "$ucfg" ]]; then mkdir -p "$csm_configs"; touch "$ucfg"; fi
             "${EDITOR:-vi}" "$ucfg"
             ;;
-        -r|--reload)
+        -r|--reload|reload)
             _setup_variables
             _log PASS "Configuration reloaded."
             ;;
@@ -2461,9 +2460,9 @@ ${bld}Maintenance:${rst}
                                                     stacks first; sudo required for system side).
 
 ${bld}Options:${rst}
- db                  | --debug                  Show verbose step-by-step logging, for any command
- dr                  | --dry-run                Show what would be done, for any command, without doing it
- fc                  | --force                  Skip confirmation prompts, for any command
+                        --debug                  Show verbose step-by-step logging, for any command
+                        --dry-run                Show what would be done, for any command, without doing it
+                        --force                  Skip confirmation prompts, for any command
  al | aliases   | -a | --aliases                Print shell aliases to eval in your shell rc
  hp | help      | -h | --help                   Show this help
  vn | version   | -v | --version                Show version
@@ -2512,7 +2511,7 @@ main() {
     if [[ "$cmd" =~ ^-[abcdeghilmnprstuv]+$ ]]; then
         local _opt _resolved=""
         local OPTIND=1
-        while getopts "abcdeghilmnprtuv" _opt "$cmd"; do
+        while getopts "abcdeghilmnprstuv" _opt "$cmd"; do
             if [[ -n "$_resolved" ]]; then
                 _log EXIT "Cannot combine multiple actions in one option: '${mgn}${cmd}${rst}'"
             fi
