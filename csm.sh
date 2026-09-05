@@ -1008,7 +1008,8 @@ stack_backup() {
     fi
 
     local tar_err tar_rc=0
-    tar_err="$(mktemp)"
+    # Guard mktemp: an empty tar_err would send tar's stderr to a bad redirect.
+    tar_err="$(mktemp)" || _log EXIT "Unable to create a temporary file for backup diagnostics."
     tar -czf "$backup_file" -C "$csm_dir" "$stack_name" 2>"$tar_err" || tar_rc=$?
 
     if [[ "$tar_rc" -eq 0 ]]; then
@@ -1841,7 +1842,10 @@ stack_ps() {
         case "$scope" in
             local)
                 _require_compose_plugin
-                local file="$(_require_compose "$stack_name")"
+                # Separate declaration/assignment so a _require_compose failure
+                # isn't masked by `local`'s own exit status under set -e.
+                local file
+                file="$(_require_compose "$stack_name")"
                 local ps_flags=()
                 [[ "$show_all" == true ]] && ps_flags=(--all)
                 if [[ -z "$("$csm_cmd" compose -f "$file" ps --quiet "${ps_flags[@]}" 2>/dev/null)" ]]; then
