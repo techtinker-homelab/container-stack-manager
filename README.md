@@ -97,7 +97,14 @@ the same script, usable anywhere `csm` is.
 Creates the folder structure and skeleton `compose.yml` for a container stack (scaffolded from `local.yml`/`swarm.yml` — see [File Layout](#file-layout) above):
 ```bash
 csm cr my_stack       # or: csm create my_stack / csm -c my_stack / csm --create my_stack
+csm cr web api db     # several at once; all share one scope
+csm cr my_stack --swarm   # force scope instead of auto-detecting
 ```
+
+Scope is auto-detected (swarm when a Swarm ingress network exists, otherwise
+local) and applies to every name in the run. It must be given as `--local` or
+`--swarm`; a bare `local`/`swarm` is rejected rather than being read as a stack
+name.
 
 ### Edit the Compose file
 Opens the newly created `compose.yml` in your default `$EDITOR`:
@@ -140,7 +147,7 @@ csm <command> [<stack-name>] [options]
 
 | Command | Flags | Description |
 |---|---|---|
-| `cr <stack>` | `new`, `create`, `-c`, `--create` | Create a new stack directory + compose scaffold |
+| `cr <stack>...` | `new`, `create`, `-c`, `--create` | Create stack directories + compose scaffolds; accepts several names at once, plus `--local`/`--swarm` to force scope |
 | `ed <stack>` | `edit`, `-e`, `--edit` | Open `compose.yml` in `$EDITOR` |
 | `rn <old> <new>` | `rename`, `-r`, `--rename` | Rename a stack directory |
 | `rc <stack>` | `recreate`, `--recreate` | Delete and recreate stack from scratch (prompts) |
@@ -160,6 +167,14 @@ csm <command> [<stack-name>] [options]
 | `sp <stack>` | `stop`, `--stop` | Stop containers without removing |
 | `rs <stack>` | `restart`, `--restart` | Restart containers |
 | `ud <stack>` | `update`, `--update` | Pull latest images then redeploy |
+
+`up`, `bn`, `rs`, and `ud` accept `-w`/`--wait`. On Swarm these deploy with
+`--detach=false`, so the command blocks until the services converge and reports
+the real outcome instead of returning as soon as Swarm accepts the spec. Without
+it they use `--detach=true`. On local (compose) stacks the flag adds `--wait` to
+`compose up`, which blocks until containers are running and healthchecks pass.
+Either way a service that never becomes healthy will block until you interrupt
+it, so prefer the default in scripts and cron.
 
 ### Information
 

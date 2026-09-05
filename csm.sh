@@ -767,27 +767,20 @@ _detect_scope() {
 # STACK LIFECYCLE (public)
 # =============================================================================
 
-stack_create() {
-    local stack_name stack_dir user_scope target_scope temp_compose temp_env
-    stack_name="${1:-}"
+# Creates one stack from the scope's template. Returns non-zero when the stack
+# already exists so a multi-name run keeps going.
+_create_one_stack() {
+    local stack_name="$1" target_scope="$2"
+    local stack_dir temp_compose temp_env
     stack_dir="$(_get_stack_dir "$stack_name")"
-    user_scope="${2:-}"
-    target_scope="local"
-
-    # Determine Target Scope
-    _log STEP "stack_create: determining target scope..."
-    if [[ -n "$user_scope" ]]; then
-        target_scope="$user_scope"
-    elif _has_swarm_ingress; then
-        _log STEP "stack_create: ingress network found, defaulting to swarm"
-        target_scope="swarm"
-    fi
-
     temp_compose="$csm_configs/${target_scope}.yml"
     temp_env="$csm_configs/${target_scope}.env"
 
     _log STEP "stack_create: name=$stack_name, dir=$stack_dir, scope=$target_scope"
-    if [[ -d "$stack_dir" ]]; then _log EXIT "Stack '${cyn}$stack_name${rst}' already exists at ${ylw}$stack_dir${rst}"; fi
+    if [[ -d "$stack_dir" ]]; then
+        _log WARN "Stack '${cyn}$stack_name${rst}' already exists at ${ylw}$stack_dir${rst}; skipping."
+        return 1
+    fi
 
     _log STEP "stack_create: creating directories..."
     install -o "$csm_uid" -g "$csm_gid" -m "$mode_exec" -d "$stack_dir"
@@ -855,6 +848,52 @@ EOF
     touch "$stack_dir/.$target_scope"
 
     _log PASS "Stack '${cyn}$stack_name${rst}' created at ${ylw}${stack_dir}${rst} [Scope: ${mgn}$target_scope${rst}]"
+}
+
+stack_create() {
+    local target_scope="" arg
+    local -a names=()
+
+    for arg in "$@"; do
+        case "$arg" in
+            --local)     target_scope="local" ;;
+            --swarm)     target_scope="swarm" ;;
+            local|swarm) _log EXIT "Set the scope with '${mgn}--${arg}${rst}'; a bare '${arg}' reads as a stack name." ;;
+            -*)          _log EXIT "Unknown option for create: '${mgn}${arg}${rst}'" ;;
+            "")          ;;
+            *)           names+=("$arg") ;;
+        esac
+    done
+
+    if [[ "${#names[@]}" -eq 0 ]]; then
+        _log EXIT "No stack name given. Usage: ${ylw}csm create <stack> [<stack>...] [--local|--swarm]${rst}"
+    fi
+
+    # Scope applies to every name in the run; swarm only when the cluster shows ingress.
+    if [[ -z "$target_scope" ]]; then
+        if _has_swarm_ingress; then
+            _log STEP "stack_create: ingress network found, defaulting to swarm"
+            target_scope="swarm"
+        else
+            target_scope="local"
+        fi
+    fi
+
+    local n created=0 skipped=0
+    for n in "${names[@]}"; do
+        if _create_one_stack "$n" "$target_scope"; then
+            created=$((created + 1))
+        else
+            skipped=$((skipped + 1))
+        fi
+    done
+
+    if [[ "${#names[@]}" -gt 1 ]]; then
+        _log INFO "Created ${created} of ${#names[@]} stack(s) [Scope: ${mgn}${target_scope}${rst}]"
+        if [[ "$skipped" -gt 0 ]]; then
+            _log WARN "${skipped} stack(s) already existed and were skipped."
+        fi
+    fi
 }
 
 stack_rename() {
@@ -1131,9 +1170,26 @@ _swarm_deploy() {
 }
 
 stack_ops() {
-    local action stack_name file
-    action="$1"
-    stack_name="${2:-}"
+    local action stack_name="" file wait_converge=false detach_flag compose_wait
+    action="$1"; shift
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -w|--wait) wait_converge=true ;;
+            "")        ;;
+            *)         if [[ -z "$stack_name" ]]; then stack_name="$1"; fi ;;
+        esac
+        shift
+    done
+
+    # Swarm deploys return as soon as the spec is accepted; --wait blocks until
+    # the services converge.
+    detach_flag="--detach=true"
+    compose_wait=""
+    if [[ "$wait_converge" == true ]]; then
+        detach_flag="--detach=false"
+        compose_wait="--wait"
+    fi
+
     file="$(_require_compose "$stack_name")"
     _detect_scope "$stack_name"
     stack_dir="$(_get_stack_dir "$stack_name")"
@@ -1144,7 +1200,7 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if _swarm_deploy "$stack_name" docker stack deploy --detach=true -c "$file" "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy "$detach_flag" -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' started."
                     else
                         _log EXIT "Failed to start Swarm stack '${cyn}$stack_name${rst}'."
@@ -1160,7 +1216,7 @@ stack_ops() {
                             fi
                             ;;
                         up)
-                            if "$csm_cmd" compose -f "$file" up -d --remove-orphans; then
+                            if "$csm_cmd" compose -f "$file" up -d --remove-orphans $compose_wait; then
                                 _log PASS "Stack '${cyn}$stack_name${rst}' is up."
                             else
                                 _log EXIT "Failed to bring up Local stack '${cyn}$stack_name${rst}'."
@@ -1222,7 +1278,7 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if _swarm_deploy "$stack_name" docker stack deploy -c "$file" "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy "$detach_flag" -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' restarted."
                     else
                         _log EXIT "Failed to restart Swarm stack '${cyn}$stack_name${rst}'."
@@ -1246,7 +1302,7 @@ stack_ops() {
                     if ! _swarm_wait_removed "$stack_name"; then
                         _log WARN "Timed out waiting for '${cyn}$stack_name${rst}' to tear down; redeploy may fail on lingering networks."
                     fi
-                    if docker stack deploy -c "$file" "$stack_name"; then
+                    if docker stack deploy "$detach_flag" -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' bounced (removed and redeployed)."
                     else
                         _log EXIT "Failed to bounce Swarm stack '${cyn}$stack_name${rst}'."
@@ -1254,7 +1310,7 @@ stack_ops() {
                     ;;
                 local)
                     "$csm_cmd" compose -f "$file" down || true
-                    if "$csm_cmd" compose -f "$file" up -d --remove-orphans; then
+                    if "$csm_cmd" compose -f "$file" up -d --remove-orphans $compose_wait; then
                         _log PASS "Stack '${cyn}$stack_name${rst}' bounced."
                     else
                         _log EXIT "Failed to bounce Local stack '${cyn}$stack_name${rst}'."
@@ -1266,14 +1322,14 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if _swarm_deploy "$stack_name" docker stack deploy -c "$file" --resolve-image=always "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy "$detach_flag" -c "$file" --resolve-image=always "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' updated."
                     else
                         _log EXIT "Failed to update Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
-                    if ( "$csm_cmd" compose -f "$file" pull && "$csm_cmd" compose -f "$file" up -d ); then
+                    if ( "$csm_cmd" compose -f "$file" pull && "$csm_cmd" compose -f "$file" up -d $compose_wait ); then
                         _log PASS "Stack '${cyn}$stack_name${rst}' updated."
                     else
                         _log EXIT "Failed to update Local stack '${cyn}$stack_name${rst}'."
@@ -1479,7 +1535,7 @@ stack_info() {
                         "$csm_cmd" compose -f "$file" config
                         _compose_config "$file"
                     else
-                        _log WARN "Stack '${cyn}$stack_name${rst}' is not deployed and the compose plugin isn't available to validate it locally. Deploy it with '${ylw}csm up $stack_name${rst}' to validate via 'docker stack deploy' (Swarm doesn't need the compose plugin), or install the compose plugin to check it beforehand."
+                        _log WARN "Stack '${cyn}$stack_name${rst}' is not deployed and the compose plugin isn't available to validate it locally. Deploy it with '${ylw}csm up $stack_name${rst}' to validate via 'docker stack deploy' (Swarm doesn't need the compose plugin), add ${ylw}-w${rst} to block until the rollout converges instead of returning once Swarm accepts it, or install the compose plugin to check it beforehand."
                     fi
                     ;;
             esac
@@ -2316,7 +2372,9 @@ ${bld}Usage:${rst} csm <command> [<stack-name>] [options]
        ${bld}sm${rst} is the same command under a shorter name.
 
 ${bld}Stack Lifecycle:${rst}
- cr | create | new | -c | --create  <stack>     Create a new stack directory + compose scaffold
+ cr | create | new | -c | --create  <stack>...  Create stack directories + compose scaffolds
+                      [--local|--swarm]         Force scope for the new stack(s)
+                                                    (default: swarm if ingress exists, else local)
  ed | edit      | -e | --edit       <stack>     Open compose.yml in \$EDITOR
  rn | rename    | -r | --rename     <old> <new> Rename a stack directory
  rc | recreate  |    | --recreate   <stack>     Delete and recreate stack from scratch (prompts)
@@ -2339,6 +2397,8 @@ ${bld}Stack Operations:${rst}
  sp | stop           | --stop       <stack>     Stop containers without removing
  rs | restart        | --restart    <stack>     Restart containers
  ud | update         | --update     <stack>     Pull latest images then redeploy
+ [-w|--wait] on up/bn/rs/ud                     Swarm only: block until services converge
+                                                    instead of returning once Swarm accepts
 
 ${bld}Information:${rst}
  in | inspect   | -i | --inspect    <stack>     Inspect + validate stack config
