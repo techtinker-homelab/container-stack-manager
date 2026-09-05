@@ -16,6 +16,9 @@ services:
       - 8888:80
     deploy:
       mode: global
+      placement:
+        constraints:
+          - node.labels.tier == worker # master
       labels:
         # Traefik reverse proxy config labels
         - traefik.enable=true
