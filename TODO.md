@@ -2,11 +2,15 @@
 
 ## Planned
 
-- **Templates feature** — implement the `csm templates` command (currently a
-  stub in `csm.sh:manage_template`) to list/fetch/run app-stack templates from
-  the configured source (gitlab/codeberg/github).
-  - Use the **store-primitives** method already put in place: `user.conf` holds
-    only the safe primitives (`CSM_TEMPLATE_SOURCE`, `CSM_TEMPLATE_BRANCH`,
+_(nothing queued)_
+
+## Done
+
+- **Templates feature** — `csm templates` (`manage_template` in `csm.sh`) lists,
+  shows, fetches, and scaffolds new stacks from app-stack templates pulled over
+  HTTPS from the configured source (gitlab/codeberg/github).
+  - Uses the **store-primitives** method: `user.conf` holds only the safe
+    primitives (`CSM_TEMPLATE_SOURCE`, `CSM_TEMPLATE_BRANCH`,
     `CSM_TEMPLATE_REPO_NAME`, `CSM_TEMPLATE_*_OWNER`); full repo/raw URLs are
     derived in code via `csm.sh:_template_url <source> <web|raw>`.
   - Do **not** reintroduce `CSM_TEMPLATE_*_URL` / `*_RAW` config keys with
