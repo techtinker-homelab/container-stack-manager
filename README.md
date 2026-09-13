@@ -185,7 +185,7 @@ it, so prefer the default in scripts and cron.
 | `ls [flags]` | `list`, `-l`, `--list` | List all stacks (default: no ports); add `p`/`ports` to show ports, `no-unmanaged` to skip unmanaged-project detection |
 | `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `-a`/`--all` for every container regardless of status (flat), or `-s`/`--stacks` for a per-stack Swarm breakdown (running only) |
 | `tm [action]` | `template`, `-t`, `--template` | Manage app-stack templates: `list` (default), `show <t>`, `fetch <t>`, `new <t> <stack>`, `update`, `rm <t>` — see [Templates](#templates) |
-| `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default) |
+| `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default), `create [name]` (create the configured CSM networks if missing, or just `<name>`; overlay on an active Swarm, bridge otherwise) |
 
 ### Configuration
 
@@ -363,8 +363,8 @@ Edit the primary file with `csm config edit`, or manually edit `CSM_DIR/.configs
 | `CSM_CONFIGS` | `${CSM_DIR}/.configs` | Config files location |
 | `CSM_SECRETS` | `${CSM_DIR}/.secrets` | Secrets backup location |
 | `CSM_TEMPLATES` | `${CSM_DIR}/.templates` | Templates location |
-| `CSM_NET_EXTERNAL` | `external_edge` | Edge/ingress-facing network (created at install) |
-| `CSM_NET_INTERNAL` | `internal_only` | Internal-only network for swarm stacks (created at install) |
+| `CSM_NET_EXTERNAL` | `external_edge` | Edge/ingress-facing network (created at install; `csm net create` recreates it if missing) |
+| `CSM_NET_INTERNAL` | `internal_only` | Internal-only network for swarm stacks (created at install; `csm net create` recreates it if missing) |
 | `CSM_NET_CIDR` | `172.20.0.0/16` | Reserved for future use — not yet applied to network creation |
 | `CSM_VOLUME_LABEL` | `csm_volume` | Reserved for future use — not yet applied to volume creation |
 | `CSM_BACKUP_MAX_AGE` | 30 | Backup retention in days (`0` = keep forever) |

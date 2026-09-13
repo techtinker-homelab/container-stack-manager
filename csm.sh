@@ -2018,6 +2018,34 @@ stack_vol() {
     esac
 }
 
+# Creates a network unless it already exists: attachable overlay on an active Docker swarm, bridge otherwise.
+_ensure_network() {
+    local net_name="$1"
+
+    if "$csm_cmd" network inspect "$net_name" >/dev/null 2>&1; then
+        _log PASS "Network '${cyn}$net_name${rst}' exists."
+        return 0
+    fi
+
+    if [[ "$csm_cmd" == "docker" && "${swarm_active:-false}" == "true" ]]; then
+        _log STEP "_ensure_network: creating attachable overlay network $net_name"
+        if "$csm_cmd" network create --driver overlay --attachable "$net_name" >/dev/null; then
+            _log PASS "Overlay network '${cyn}$net_name${rst}' created."
+        else
+            _log FAIL "Failed to create overlay network '${cyn}$net_name${rst}'."
+            return 1
+        fi
+    else
+        _log STEP "_ensure_network: creating bridge network $net_name"
+        if "$csm_cmd" network create "$net_name" >/dev/null; then
+            _log PASS "Bridge network '${cyn}$net_name${rst}' created."
+        else
+            _log FAIL "Failed to create bridge network '${cyn}$net_name${rst}'."
+            return 1
+        fi
+    fi
+}
+
 net_info() {
     local action="${1:-list}"
     local target="${2:-${csm_network}}"
@@ -2032,6 +2060,17 @@ net_info() {
         -i|--inspect|inspect)
             "$csm_cmd" network inspect "$target"
             ;;
+        -c|--create|create|ensure)
+            # A named network creates just that one; no name ensures both configured CSM networks.
+            local rc=0
+            if [[ -n "${2:-}" ]]; then
+                _ensure_network "$2" || rc=1
+            else
+                _ensure_network "$csm_net_external" || rc=1
+                _ensure_network "$csm_net_internal" || rc=1
+            fi
+            return "$rc"
+            ;;
         -l|-ls|--list|list|"")
             "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
                 | sort \
@@ -2039,7 +2078,7 @@ net_info() {
             ;;
         *)
                 _log FAIL "Unknown net action: ${mgn}$action${rst}"
-                _log INFO "Available: h|host, i|inspect [name], l|ls|list"
+                _log INFO "Available: h|host, i|inspect [name], l|ls|list, c|create [name]"
                 return 1
             ;;
     esac
@@ -2391,7 +2430,7 @@ show_info() {
         swarm_line="inactive (stacks default to local scope)"
     fi
 
-    local net_ext_status="missing" net_int_status="missing"
+    local net_ext_status="missing (run: csm net create)" net_int_status="missing (run: csm net create)"
     "$csm_cmd" network inspect "$csm_net_external" >/dev/null 2>&1 && net_ext_status="ok"
     "$csm_cmd" network inspect "$csm_net_internal" >/dev/null 2>&1 && net_int_status="ok"
 
@@ -2651,6 +2690,8 @@ ${bld}Information:${rst}
                       [-h|--host]               Display host networking info
                       [-i|--inspect] <name>     Inspect specific container network
                       [-l|--list]               List container networks on host
+                      [-c|--create] [name]      Create missing CSM networks (or just <name>);
+                                                    overlay on an active Swarm, bridge otherwise
 
 ${bld}Volumes:${rst}
  vo | volume         | --volume      <stack> [action] [vol] [path]
