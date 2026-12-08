@@ -17,6 +17,8 @@ services:
     deploy:
       mode: global
       placement:
+        # Tasks start only on nodes labelled tier=worker (docker node update --label-add tier=worker <node>);
+        # delete the constraint to run on every node.
         constraints:
           - node.labels.tier == worker # master
       labels:
