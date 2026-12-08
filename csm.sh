@@ -8,32 +8,33 @@
 # Repository file layout (pre-install):
 #   ./<repo>/
 #   ├── csm.sh              ← Main runtime script (symlinked to /usr/local/bin/csm or ~/.local/bin/csm during install)
-#   ├── csm-install.sh      ← One-shot installer (run once; sets up the environment)
-
-#   ├── example.env         ← Example environment template
+#   ├── install-csm.sh      ← Installer, updater, tier migrator and uninstaller
+#   ├── local.env/swarm.env ← Environment scaffolds copied into each stack at creation
+#   ├── local.yml/swarm.yml ← Compose scaffolds copied into each stack at creation
 #   └── README.md           ← Project description and instructions for installation and use.
 #
-# Installed layout:
-#   /srv/stacks/                    ← CSM root directory
+# Installed layout ($HOME/stacks for a user install, /srv/stacks for a system install):
+#   <CSM_DIR>/                      ← CSM root directory
 #   ├── .backups/
 #   │  └── <stack>/
-#   │     └── <stack>-YYYYMMDD_HHMMSS.tar.gz  ← backup file for each stack
+#   │     └── <stack>_YYYYMMDD_HHMMSS.tar.gz  ← backup file for each stack
 #   ├── .configs/
 #   │  ├── csm.sh                   ← main CSM script containing all helper scripts
 #   │  ├── user.conf                ← user configuration variables
 #   │  ├── local.env                ← Podman and Docker Local variables
 #   │  ├── local.yml                ← example compose.yml for "local" Docker & Podman
 #   │  ├── swarm.env                ← Docker Swarm specific variables
-#   │  ├── swarm.yml                ← example compose.yml for Docker Swarm only
-#   │  └── user.conf                ← user overrides (optional)
+#   │  └── swarm.yml                ← example compose.yml for Docker Swarm only
 #   ├── .secrets/
 #   │  └── <variable_name>.secret   ← one secret file per secret variable
 #   ├── .templates/
-#   │  └── <stack>/                 ← descriptive name of the stack
+#   │  ├── .manifest                ← cached template index
+#   │  └── <template>/              ← cached app-stack template
 #   │     ├── compose.yml           ← pre-made compose.yml tailored to work with CSM
-#   │     └── example.env           ← variables required for this specific compose.yml
+#   │     └── .env                  ← variables for this compose.yml (optional)
 #   └── <stack>/
-#      ├── .env                     ← symlinked to the .scope.env / custom .env
+#      ├── .env                     ← copied from the scope's env scaffold or the template
+#      ├── .local or .swarm         ← scope marker file
 #      ├── compose.yml              ← stack containers configuration file
 #      └── appdata/                 ← stack appdata directory for each container
 # =============================================================================
@@ -49,8 +50,13 @@ csm_debug="${CSM_DEBUG:-0}"     # set to "1" to display debug step messages
 csm_cmd=""      # set by _detect_runtime
 scope=""        # set by _detect_scope
 dry_run=0       # set to 1 to show what would be done without making changes
-forced_mode=0   # set to 1 to force-apply permission fixes without prompting
+forced_mode=0   # set to 1 to skip confirmation prompts
 swarm_stacks="" # populated lazily by _get_swarm_stacks / _ensure_csm_state
+_stack_env=()   # KEY=VALUE pairs for swarm deploys, filled by _load_stack_env
+
+# USER and HOME are unset under cron, systemd units and `env -i`.
+USER="${USER:-$(id -un 2>/dev/null || echo unknown)}"
+HOME="${HOME:-}"
 
 # Permission modes (symbolic form — compatible with GNU and BSD install)
 readonly mode_exec="770"   # executables:  rwxrwx---
@@ -111,7 +117,7 @@ _log() {
         EXIT|FAIL)  color="${red}" ;;
         INFO)       color="${cyn}" ;;
         PASS)       color="${grn}" ;;
-        STEP)       color="${mgn}"; [[ "${csm_debug:-0}" == "0" ]] && return 0 ;;
+        STEP)       color="${mgn}"; [[ "${csm_debug:-0}" == "1" ]] || return 0 ;;
         WARN)       color="${ylw}" ;;
         *)          color="${ylw}"
                     message="[Unknown log type: '${original_level}'] ${message}"
@@ -156,13 +162,13 @@ _get_gid() {
             gid=$(dscl . -read /Groups/"$group_name" PrimaryGroupID 2>/dev/null | awk '{print $2}')
             ;;
         Linux)
-            gid=$(getent group "$group_name" | cut -d: -f3)
+            gid=$(getent group "$group_name" 2>/dev/null | cut -d: -f3)
             ;;
     esac
 
-    # Fallback: try to get from current user's groups
+    # Fallback: the invoking user's primary group
     if [[ -z "$gid" ]]; then
-        gid=$(id -G "$USER" 2>/dev/null | tr ' ' '\n' | grep -w "$(id -gn "$USER" 2>/dev/null || echo "$group_name")" | head -1)
+        gid=$(id -g 2>/dev/null)
     fi
 
     echo "$gid"
@@ -178,7 +184,7 @@ _get_group() {
             group_name=$(dscl . -search /Groups PrimaryGroupID "$gid" 2>/dev/null | head -1 | cut -d: -f1)
             ;;
         Linux)
-            group_name=$(getent group "$gid" | cut -d: -f1)
+            group_name=$(getent group "$gid" 2>/dev/null | cut -d: -f1)
             ;;
     esac
 
@@ -201,7 +207,7 @@ _get_uid() {
             uid=$(dscl . -read /Users/"$user_name" UniqueID 2>/dev/null | awk '{print $2}')
             ;;
         Linux)
-            uid=$(getent passwd "$user_name" | cut -d: -f3)
+            uid=$(getent passwd "$user_name" 2>/dev/null | cut -d: -f3)
             ;;
     esac
 
@@ -223,7 +229,7 @@ _get_owner() {
             user_name=$(dscl . -search /Users UniqueID "$uid" 2>/dev/null | head -1 | cut -d: -f1)
             ;;
         Linux)
-            user_name=$(getent passwd "$uid" | cut -d: -f1)
+            user_name=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1)
             ;;
     esac
 
@@ -238,8 +244,17 @@ _get_owner() {
 
 # Clean Docker/Podman port strings (removes 0.0.0.0, [::], *, dedupes, trims trailing comma)
 clean_ports() {
-    sed 's/0\.0\.0\.0://g; s/\[::\]://g; s/\*://g' <<<"$1" |
-        tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//' || true
+    sed 's/0\.0\.0\.0://g; s/\[::\]://g; s/::://g; s/\*://g; s/, */,/g' <<<"$1" |
+        tr ',' '\n' | sed '/^$/d' | sort -u | tr '\n' ',' | sed 's/,$//' || true
+}
+
+# Echoes the compose project name a stack directory name maps to: lowercase,
+# limited to [a-z0-9_-], starting with a letter or digit.
+_compose_project_name() {
+    local name="${1,,}"
+    name="${name//[^a-z0-9_-]/}"
+    name="${name#"${name%%[a-z0-9]*}"}"
+    printf '%s\n' "$name"
 }
 
 # Lazy cached, non-fatal check for whether "$csm_cmd compose" actually works.
@@ -264,6 +279,20 @@ _require_compose_plugin() {
 
 _detect_runtime() {
     [[ -v csm_cmd && -n "$csm_cmd" ]] && return 0
+
+    # A configured CSM_RUNTIME wins whenever its binary is installed.
+    case "${CSM_RUNTIME:-}" in
+        docker|podman)
+            if _check_cmd "$CSM_RUNTIME"; then
+                declare -g csm_cmd="$CSM_RUNTIME"
+                _log STEP "_detect_runtime: using configured CSM_RUNTIME=${csm_cmd}"
+                return 0
+            fi
+            _log WARN "CSM_RUNTIME is '${CSM_RUNTIME}' but that command is not installed; auto-detecting."
+            ;;
+        "") ;;
+        *)  _log WARN "Ignoring unsupported CSM_RUNTIME '${CSM_RUNTIME}' (expected docker or podman); auto-detecting." ;;
+    esac
 
     _log STEP "_detect_runtime: probing container runtimes..."
 
@@ -329,8 +358,9 @@ _has_swarm_ingress() {
         return "${swarm_has_ingress:-1}"
     fi
 
+    # Podman has no swarm, whatever a co-installed docker reports.
     local has_ingress=1
-    if docker network inspect ingress >/dev/null 2>&1; then
+    if [[ "${csm_cmd:-}" != "podman" ]] && docker network inspect ingress >/dev/null 2>&1; then
         has_ingress=0
     fi
     declare -g swarm_has_ingress="$has_ingress"
@@ -349,11 +379,12 @@ _ensure_identity() {
         if _is_system_install; then
             declare -g csm_gid="${CSM_GID:-$(_get_gid "${csm_cmd:-docker}")}"
         else
-            declare -g csm_gid="$(id -g)"
+            # Under sudo, a user install keeps the invoking user's group.
+            declare -g csm_gid="${SUDO_GID:-$(id -g)}"
         fi
     fi
     if [[ ! -v csm_uid || -z "$csm_uid" ]]; then
-        declare -g csm_uid="${CSM_UID:-$(_get_uid)}"
+        declare -g csm_uid="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
     fi
     if [[ ! -v csm_group || -z "$csm_group" ]]; then
         declare -g csm_group="$(_get_group "${csm_gid:-}")"
@@ -407,27 +438,39 @@ _check_prereqs() {
 
     _log STEP "_check_prereqs: csm_group=$csm_group csm_gid=$csm_gid csm_uid=$csm_uid"
 
-    # Check stacks directory permissions (now that uid/gid are known)
-    _ensure_perms "$csm_dir"
+    # Check stacks directory permissions
+    if [[ ! -d "$csm_dir" ]]; then
+        _log EXIT "Stacks directory not found: ${ylw}$csm_dir${rst} (run install-csm.sh to create it, or set CSM_DIR)."
+    fi
+    _ensure_perms "$csm_dir" || true
 
     # Check backups directory existence
     if [[ ! -d "$csm_backups" ]]; then
-        _log WARN "Backups directory not found: ${ylw}$csm_backups${rst} (run csm-install.sh to repair)"
+        _log WARN "Backups directory not found: ${ylw}$csm_backups${rst} (run install-csm.sh to repair)"
     fi
 }
 
+# Default-yes question. --force and end-of-input both take the default.
 _confirm_yes() {
-    local prompt="${1:-Are you sure?}"
-    read -r -p "${ylw}${bld} ${prompt} [Y/n]: ${rst}" reply
-    if [[ -z "${reply}" || "${reply,,}" == "y" ]]; then return 0; fi
-    return 1 # Explicitly return 1 so the script doesn't crash
+    local prompt="${1:-Are you sure?}" reply=""
+    if [[ "$forced_mode" == 1 ]]; then return 0; fi
+    read -r -p "${ylw}${bld} ${prompt} [Y/n]: ${rst}" reply || true
+    case "${reply,,}" in
+        ""|y|yes) return 0 ;;
+        *)        return 1 ;;
+    esac
 }
 
+# Default-no question. --force answers yes unless $2 is "always", which keeps the
+# prompt. End-of-input takes the default.
 _confirm_no() {
-    local prompt="${1:-Are you sure?}"
-    read -r -p "${red}${bld} ${prompt} [y/N]: ${rst}" reply
-    if [[ "${reply,,}" == "y" ]]; then return 0; fi
-    return 1 # Explicitly return 1
+    local prompt="${1:-Are you sure?}" mode="${2:-}" reply=""
+    if [[ "$forced_mode" == 1 && "$mode" != "always" ]]; then return 0; fi
+    read -r -p "${red}${bld} ${prompt} [y/N]: ${rst}" reply || true
+    case "${reply,,}" in
+        y|yes) return 0 ;;
+        *)     return 1 ;;
+    esac
 }
 
 # =============================================================================
@@ -522,6 +565,15 @@ _setup_variables() {
 
     csm_net_external="${CSM_NET_EXTERNAL:-external_edge}"
     csm_net_internal="${CSM_NET_INTERNAL:-internal_only}"
+    # Network names are held to the charset the runtime accepts; anything else falls back to the default.
+    if [[ ! "$csm_net_external" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        _log WARN "Invalid CSM_NET_EXTERNAL '${csm_net_external}'; using external_edge."
+        csm_net_external="external_edge"
+    fi
+    if [[ ! "$csm_net_internal" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        _log WARN "Invalid CSM_NET_INTERNAL '${csm_net_internal}'; using internal_only."
+        csm_net_internal="internal_only"
+    fi
     csm_network="$csm_net_external"
     csm_version="${CSM_VERSION:-unknown}"
 }
@@ -533,11 +585,12 @@ readonly -a _csm_perm_prune=(-type d \( -name 'appdata' -o -name 'certs' -o -nam
 # (*.sh keeps 770), .secrets/ dir gets 700. Never touches ownership or certs/.secrets contents.
 _apply_standard_perms() {
     local target="$1" dir_mode="$2"
-    find "$target" "${_csm_perm_prune[@]}" -type f ! -name '*.sh' -exec chmod 660 {} + 2>/dev/null || true
-    find "$target" "${_csm_perm_prune[@]}" -type f -name '*.sh' -exec chmod 770 {} + 2>/dev/null || true
-    find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod "$dir_mode" {} + 2>/dev/null || true
+    # -H follows a symlinked $target itself, never links found below it.
+    find -H "$target" "${_csm_perm_prune[@]}" -type f ! -name '*.sh' -exec chmod 660 {} + 2>/dev/null || true
+    find -H "$target" "${_csm_perm_prune[@]}" -type f -name '*.sh' -exec chmod 770 {} + 2>/dev/null || true
+    find -H "$target" "${_csm_perm_prune[@]}" -type d -exec chmod "$dir_mode" {} + 2>/dev/null || true
     [[ "$dir_mode" == "2770" ]] \
-        && { find "$target" "${_csm_perm_prune[@]}" -type d -exec chmod g+s {} + 2>/dev/null || true; }
+        && { find -H "$target" "${_csm_perm_prune[@]}" -type d -exec chmod g+s {} + 2>/dev/null || true; }
     [[ -d "${target}/.secrets" ]] && chmod 700 "${target}/.secrets" 2>/dev/null || true
 }
 
@@ -546,10 +599,16 @@ _is_system_install() {
     local _is_system="${CSM_SYSTEM_INSTALL:-0}"
     local _resolved
     _resolved="$(readlink -f "$csm_dir" 2>/dev/null || echo "$csm_dir")"
-    if [[ "$_is_system" != 1 ]] && [[ "$_resolved" == /srv/* || "$_resolved" == /opt/* || "$_resolved" == /usr/* ]]; then
+    if [[ "$_is_system" != 1 ]] && [[ "$_resolved" == /srv/* || "$_resolved" == /opt/* || "$_resolved" == /usr/* ]] \
+        && [[ -z "$HOME" || "$_resolved" != "$(readlink -f "$HOME" 2>/dev/null || echo "$HOME")/"* ]]; then
         _is_system=1
     fi
     [[ "$_is_system" == 1 ]]
+}
+
+# Echoes the directory mode of the install tier: 2770 (setgid) for system, 770 for user.
+_dir_mode() {
+    if _is_system_install; then echo "2770"; else echo "$mode_exec"; fi
 }
 
 _ensure_perms() {
@@ -592,6 +651,9 @@ _ensure_perms() {
     local should_fix=false
     if [[ "$forced_mode" == 1 ]]; then
         should_fix=true
+    elif [[ ! -t 0 ]]; then
+        # Without a terminal, stdin belongs to the command (e.g. a piped secret) and is not read.
+        _log INFO "Not prompting without a terminal; run ${ylw}csm fp${rst} to fix permissions."
     elif [[ "$target" == "$csm_dir" ]]; then
         if _confirm_yes "Should I run ${cyn}chmod -R${rst} for the incorrectly permissioned stacks folder?"; then
             should_fix=true
@@ -647,29 +709,37 @@ stack_fix_perms() {
     _apply_standard_perms "$target" "$expected_mode"
 
     if [[ -d "${target}/.secrets" ]]; then
-        find "${target}/.secrets" -type f -exec chmod 600 {} +
+        find "${target}/.secrets" -type f -exec chmod 600 {} + 2>/dev/null \
+            || _log WARN "Could not set every secret file under ${ylw}${target}/.secrets${rst} to 600."
     fi
 
-    # certs: directory 700, files 600.
-    find "$target" -type d -name 'certs' -exec chmod 700 {} +
-    find "$target" -path '*/certs/*' -type f -exec chmod 600 {} +
+    # certs: directory 700, files 600. Container-owned appdata/ is never entered.
+    find -H "$target" -type d -name 'appdata' -prune -o -type d -name 'certs' -exec chmod 700 {} + 2>/dev/null \
+        || _log WARN "Could not set every certs directory under ${ylw}$target${rst} to 700."
+    find -H "$target" -type d -name 'appdata' -prune -o -path '*/certs/*' -type f -exec chmod 600 {} + 2>/dev/null \
+        || _log WARN "Could not set every certs file under ${ylw}$target${rst} to 600."
 
     # Only chown when running as root; prune keeps container-owned UIDs intact.
     if [[ "$(id -u)" -eq 0 ]]; then
         # -h: never dereference symlinks, so a planted link can't redirect the chown.
-        find "$target" "${_csm_perm_prune[@]}" -exec chown -h "${csm_uid}:${csm_gid}" {} + 2>/dev/null \
+        find -H "$target" "${_csm_perm_prune[@]}" -exec chown -h "${csm_uid}:${csm_gid}" {} + 2>/dev/null \
             || _log WARN "chown failed on ${ylw}$target${rst}"
     else
-        _log WARN "Not running as root — skipping chown. Re-run with sudo to fix ownership."
+        _log WARN "Not running as root — skipping chown. To fix ownership too: ${ylw}sudo ${script_dir}/csm.sh fp${stack_name:+ $stack_name}${rst}"
     fi
 
     _log PASS "Permissions corrected on ${ylw}$target${rst}"
 }
 
+# True when $1 passes the stack-name allowlist.
+_valid_name() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]
+}
+
 _require_name() {
     if [[ -z "${1:-}" ]]; then _log EXIT "Stack name is required."; fi
     # Strict allowlist: blocks path traversal ('/', '..'), hidden names, and shell metacharacters.
-    if [[ ! "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    if ! _valid_name "$1"; then
         _log EXIT "Invalid stack name '${cyn}$1${rst}': must start with a letter or digit and contain only letters, digits, '_', '.', '-'."
     fi
     _log STEP "_require_name: ${1:-}"
@@ -685,8 +755,9 @@ _get_stack_dir() {
 }
 
 # Echoes NUL-delimited paths of top-level stack directories under $1 (excludes dotdirs).
+# -L counts a symlink to a directory as one, for $1 itself and for each stack.
 _list_stack_dirs() {
-    find "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
+    find -L "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
 }
 
 # Returns the first compose file found, in priority order.
@@ -701,7 +772,7 @@ _find_compose_file() {
     # *-compose.yaml/yml catches docker-compose.*, podman-compose.*, appname-compose.*
     for f in "$dir"/*-compose.yaml "$dir"/*-compose.yml; do
         [[ -f "$f" ]] || continue
-        if [[ ! -e "$dir/compose.yaml" ]]; then
+        if [[ ! -e "$dir/compose.yaml" && "${dry_run:-0}" != "1" ]]; then
             ln -sf "$(basename "$f")" "$dir/compose.yaml" 2>/dev/null \
                 && _log STEP "_find_compose_file: created compose.yaml -> $(basename "$f")"
         fi
@@ -755,7 +826,7 @@ _detect_scope() {
     # Check swarm status, otherwise set local scope
     if [[ "${swarm_active:-false}" == "true" ]]; then
         # Swarm is active, now check if stack is deployed
-        if <<<"$swarm_stacks" grep -qw "$stack_name"; then
+        if <<<"$swarm_stacks" grep -qxF -- "$stack_name"; then
             _log STEP "_detect_scope: stack found in swarm_stacks -> swarm"
             scope="swarm"
             return 0
@@ -776,35 +847,53 @@ _detect_scope() {
 # STACK LIFECYCLE (public)
 # =============================================================================
 
-# Creates one stack from the scope's template, or from a named app-stack
-# template when $3 is set. Returns non-zero when the stack already exists so a
-# multi-name run keeps going.
+# Creates one stack from the scope's scaffold, or from the app-stack template named by $3.
+# Returns 1 when the stack already exists and 2 when a step fails.
 _create_one_stack() {
     local stack_name="$1" target_scope="$2" template_name="${3:-}"
     local stack_dir temp_compose temp_env
     stack_dir="$(_get_stack_dir "$stack_name")"
 
+    _log STEP "stack_create: name=$stack_name, dir=$stack_dir, scope=$target_scope"
+    if [[ -e "$stack_dir" || -L "$stack_dir" ]]; then
+        _log WARN "Stack '${cyn}$stack_name${rst}' already exists at ${ylw}$stack_dir${rst}; skipping."
+        return 1
+    fi
+
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would create stack '${cyn}$stack_name${rst}' at ${ylw}$stack_dir${rst} [Scope: ${mgn}$target_scope${rst}]${template_name:+ from template '${template_name}'}"
+        return 0
+    fi
+
+    # Scaffold file names come from CSM_YML_<SCOPE> / CSM_ENV_<SCOPE>, reduced to a basename.
+    local yml_var="CSM_YML_${target_scope^^}" env_var="CSM_ENV_${target_scope^^}"
+    local scope_yml="${!yml_var:-${target_scope}.yml}" scope_env="${!env_var:-${target_scope}.env}"
+    scope_yml="$csm_configs/${scope_yml##*/}"
+    scope_env="$csm_configs/${scope_env##*/}"
+
     if [[ -n "$template_name" ]]; then
-        # Scaffold from a fetched template instead of the built-in scope scaffold.
         local _tdir
         _tdir="$(_tmpl_ensure_cached "$template_name")" \
             || _log EXIT "Could not obtain template '${cyn}${template_name}${rst}'."
         temp_compose="${_tdir}/compose.yml"
         temp_env="${_tdir}/.env"
+        # A template without its own .env gets the scope's env scaffold.
+        [[ -f "$temp_env" ]] || temp_env="$scope_env"
         _log STEP "stack_create: using template '${template_name}' from ${_tdir}"
     else
-        temp_compose="$csm_configs/${target_scope}.yml"
-        temp_env="$csm_configs/${target_scope}.env"
+        temp_compose="$scope_yml"
+        temp_env="$scope_env"
     fi
 
-    _log STEP "stack_create: name=$stack_name, dir=$stack_dir, scope=$target_scope"
-    if [[ -d "$stack_dir" ]]; then
-        _log WARN "Stack '${cyn}$stack_name${rst}' already exists at ${ylw}$stack_dir${rst}; skipping."
-        return 1
-    fi
+    local dir_mode
+    dir_mode="$(_dir_mode)"
 
     _log STEP "stack_create: creating directories..."
-    install -o "$csm_uid" -g "$csm_gid" -m "$mode_exec" -d "$stack_dir"
+    if ! install -m "$dir_mode" -d "$stack_dir" "$stack_dir/appdata"; then
+        _log FAIL "Could not create ${ylw}$stack_dir${rst}."
+        rm -rf "$stack_dir"
+        return 2
+    fi
 
     local reverse_proxy_list=(
         traefik
@@ -816,19 +905,23 @@ _create_one_stack() {
         npm
         haproxy
     )
+    local app_name
     for app_name in "${reverse_proxy_list[@]}"; do
         if [[ "${stack_name}" == "${app_name}" ]]; then
-            install -o "$csm_uid" -g "$csm_gid" -m "$mode_dirs" -d "$stack_dir"/certs
+            install -m "$mode_dirs" -d "$stack_dir"/certs || true
         fi
     done
 
     # Handle Compose File
     if [[ -f "$temp_compose" ]]; then
         _log STEP "stack_create: copying template $temp_compose"
-        install -o "$csm_uid" -g "$csm_gid" -m "$mode_conf" "$temp_compose" "$stack_dir/compose.yml"
-
         # Inject the dynamic network name into the static template
-        sed -i.bak "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"
+        if ! install -m "$mode_conf" "$temp_compose" "$stack_dir/compose.yml" \
+            || ! sed -i.bak "s/CSM_NETWORK_PLACEHOLDER/${csm_network}/g" "$stack_dir/compose.yml"; then
+            _log FAIL "Could not write ${ylw}$stack_dir/compose.yml${rst}."
+            rm -rf "$stack_dir"
+            return 2
+        fi
         rm -f "$stack_dir/compose.yml.bak"
 
         if [[ -n "$template_name" ]]; then
@@ -838,7 +931,7 @@ _create_one_stack() {
         fi
     else
         _log WARN "Template not found: ${ylw}$temp_compose${rst}. Falling back to internal boilerplate."
-        cat > "${stack_dir}/compose.yml" <<EOF
+        if ! cat > "${stack_dir}/compose.yml" <<EOF
 networks:
   ${csm_network}:
     external: true
@@ -847,30 +940,45 @@ services:
   # Add your service definitions here
   app:
     image: repo/imagename:latest
-    restart: unless_stopped
+    restart: unless-stopped
     networks:
-        - ${csm_network}
+      - ${csm_network}
 EOF
+        then
+            _log FAIL "Could not write ${ylw}$stack_dir/compose.yml${rst}."
+            rm -rf "$stack_dir"
+            return 2
+        fi
     fi
 
     # Handle Env File
     if [[ -f "$temp_env" ]]; then
         _log STEP "stack_create: copying env template $temp_env"
-        install -o "$csm_uid" -g "$csm_gid" -m "$mode_conf" "$temp_env" "$stack_dir/.env"
+        install -m "$mode_conf" "$temp_env" "$stack_dir/.env" \
+            || _log WARN "Could not copy ${ylw}$temp_env${rst}; ${ylw}$stack_dir/.env${rst} is missing."
     else
         _log STEP "stack_create: no template found, creating empty .env"
-        : > "${stack_dir}/.env"
+        : > "${stack_dir}/.env" || _log WARN "Could not create ${ylw}$stack_dir/.env${rst}."
     fi
 
-    _log STEP "stack_create: fixing permissions"
-    _ensure_perms "$stack_dir"
-
-    # If a template wrote an appname-convention file, ensure the compose.yaml symlink now
+    # If a template wrote an appname-convention file, ensure the compose.yaml symlink exists
     _find_compose_file "$stack_dir" >/dev/null || true
 
     # Lock in the scope with a marker file
     _log STEP "stack_create: dropping .$target_scope marker file"
-    touch "$stack_dir/.$target_scope"
+    : > "$stack_dir/.$target_scope" || _log WARN "Could not write the ${ylw}.$target_scope${rst} scope marker."
+
+    chmod "$mode_conf" "$stack_dir/compose.yml" "$stack_dir/.env" "$stack_dir/.$target_scope" 2>/dev/null || true
+
+    # As root, the whole stack goes to the stack owner; otherwise it belongs to the caller,
+    # with the CSM group on a system install.
+    if [[ "$(id -u)" -eq 0 ]]; then
+        chown -R "${csm_uid}:${csm_gid}" "$stack_dir" \
+            || _log WARN "Could not set ownership on ${ylw}$stack_dir${rst}."
+    elif _is_system_install; then
+        chgrp -R "$csm_gid" "$stack_dir" 2>/dev/null \
+            || _log WARN "Could not set group ${csm_gid} on ${ylw}$stack_dir${rst}."
+    fi
 
     _log PASS "Stack '${cyn}$stack_name${rst}' created at ${ylw}${stack_dir}${rst} [Scope: ${mgn}$target_scope${rst}]"
 }
@@ -903,22 +1011,98 @@ stack_create() {
             target_scope="local"
         fi
     fi
+    if [[ "$target_scope" == "swarm" && "$csm_cmd" == "podman" ]]; then
+        _log EXIT "Swarm scope needs Docker; the active runtime is podman."
+    fi
 
-    local n created=0 skipped=0
+    local n rc created=0 skipped=0 failed=0
     for n in "${names[@]}"; do
-        if _create_one_stack "$n" "$target_scope"; then
-            created=$((created + 1))
-        else
-            skipped=$((skipped + 1))
-        fi
+        rc=0
+        _create_one_stack "$n" "$target_scope" || rc=$?
+        case "$rc" in
+            0) created=$((created + 1)) ;;
+            1) skipped=$((skipped + 1)) ;;
+            *) failed=$((failed + 1)) ;;
+        esac
     done
 
     if [[ "${#names[@]}" -gt 1 ]]; then
-        _log INFO "Created ${created} of ${#names[@]} stack(s) [Scope: ${mgn}${target_scope}${rst}]"
+        _log INFO "$([[ "${dry_run:-0}" == "1" ]] && echo "Would create" || echo "Created") ${created} of ${#names[@]} stack(s) [Scope: ${mgn}${target_scope}${rst}]"
         if [[ "$skipped" -gt 0 ]]; then
             _log WARN "${skipped} stack(s) already existed and were skipped."
         fi
     fi
+    if [[ "$failed" -gt 0 ]]; then
+        _log FAIL "${failed} stack(s) could not be created."
+        return 1
+    fi
+}
+
+# True when a stack has running local containers or is a deployed swarm stack;
+# $2 = "any" also counts stopped containers.
+_stack_is_running() {
+    local name="$1"
+    local -a all=()
+    [[ "${2:-}" == "any" ]] && all=(-a)
+    if [[ "${swarm_active:-false}" == "true" ]] && grep -qxF -- "$name" <<<"$(_get_swarm_stacks)"; then
+        return 0
+    fi
+    [[ -n "$("$csm_cmd" ps "${all[@]}" -q --filter "label=com.docker.compose.project=$(_compose_project_name "$name")" 2>/dev/null)" ]]
+}
+
+# Removes a stack's containers ahead of deleting its directory. A stack with no
+# compose file, or a swarm stack that is not deployed, has nothing to remove.
+_stack_teardown() {
+    local name="$1" dir file
+    dir="$(_get_stack_dir "$name")"
+    _detect_scope "$name"
+    if [[ "$scope" == "swarm" ]]; then
+        if grep -qxF -- "$name" <<<"$(_get_swarm_stacks)"; then
+            docker stack rm "$name" || return 1
+            _swarm_wait_removed "$name" \
+                || _log WARN "Timed out waiting for '${cyn}$name${rst}' to leave the swarm; its containers may still be stopping."
+        fi
+        return 0
+    fi
+    if ! file="$(_find_compose_file "$dir")"; then
+        _log INFO "No compose file in ${ylw}$dir${rst}; no containers to bring down."
+        return 0
+    fi
+    if ! _detect_compose_plugin; then
+        _log WARN "'${csm_cmd} compose' is not available."
+        return 1
+    fi
+    "$csm_cmd" compose -f "$file" down
+}
+
+# Runs _stack_teardown; a failure stops the command unless --force is set.
+_stack_teardown_or_exit() {
+    local name="$1"
+    _stack_teardown "$name" && return 0
+    if [[ "$forced_mode" == 1 ]]; then
+        _log WARN "Could not bring down '${cyn}$name${rst}'; continuing because --force was given."
+        return 0
+    fi
+    _log EXIT "Could not bring down '${cyn}$name${rst}', so it was not deleted. Fix the runtime error, or re-run with ${mgn}--force${rst} to delete anyway."
+}
+
+# Deletes a stack directory. Files the caller cannot remove (container-owned
+# appdata) are reported together with the command that removes the rest.
+_remove_stack_dir() {
+    local dir="$1"
+    if rm -rf "$dir" 2>/dev/null; then
+        return 0
+    fi
+    _log FAIL "Could not remove everything under ${ylw}$dir${rst}; container-owned files usually need root."
+    _log INFO "Remove what is left with: ${ylw}sudo rm -rf '${dir}'${rst}"
+    return 1
+}
+
+# Opens $1 in $EDITOR, which may carry arguments (e.g. "code -w").
+_run_editor() {
+    local -a editor
+    read -r -a editor <<< "${EDITOR:-vi}"
+    "${editor[@]}" "$1"
 }
 
 stack_rename() {
@@ -928,21 +1112,36 @@ stack_rename() {
     new_name="${2:-}"
     new_dir="$(_get_stack_dir "$new_name")"
 
-    if [[ -d "$new_dir" ]]; then
+    if [[ -e "$new_dir" ]]; then
         _log EXIT "Stack '${cyn}$new_name${rst}' already exists at ${ylw}$new_dir${rst}"
     fi
     if [[ ! -d "$old_dir" ]]; then
         _log EXIT "Stack '${cyn}$old_name${rst}' not found at ${ylw}$old_dir${rst}"
     fi
+    # Only a stack with no containers is renamed: containers are tied to the old project name.
+    if _stack_is_running "$old_name" any; then
+        _log EXIT "Stack '${cyn}$old_name${rst}' has containers. Remove them first: ${mgn}csm down ${old_name}${rst}"
+    fi
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would rename ${ylw}$old_dir${rst} to ${ylw}$new_dir${rst}"
+        return 0
+    fi
     mv "$old_dir" "$new_dir"
     _log PASS "Stack '${cyn}$old_name${rst}' renamed to '${cyn}$new_name${rst}'."
+    if [[ -d "$csm_backups/$old_name" ]]; then
+        _log INFO "Existing backups stay under ${ylw}$csm_backups/$old_name${rst}."
+    fi
 }
 
 stack_edit() {
     local stack_name stack_dir file
     read -r stack_name stack_dir <<< "$(_stack_validate "${1:-}")"
     file="$(_require_compose "$stack_name")"
-    "${EDITOR:-vi}" "$file"
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would open ${ylw}$file${rst} in ${EDITOR:-vi}"
+        return 0
+    fi
+    _run_editor "$file"
 }
 
 # Reports why a backup failed: tar's own message, then the conditions that
@@ -1000,12 +1199,28 @@ stack_backup() {
             _log INFO "Cancelled."
             return 0
         fi
-        local d count=0
+        local d name count=0 failed=0
         while IFS= read -r -d '' d; do
-            stack_backup "$(basename "$d")" || true
-            count=$((count + 1))
+            name="$(basename "$d")"
+            if ! _valid_name "$name"; then
+                _log WARN "Skipping ${ylw}$d${rst}: not a valid stack name."
+                continue
+            fi
+            if stack_backup "$name"; then
+                count=$((count + 1))
+            else
+                failed=$((failed + 1))
+            fi
         done < <(_list_stack_dirs "$csm_dir")
-        _log PASS "Backed up ${count} stack(s)."
+        if [[ "$failed" -gt 0 ]]; then
+            _log FAIL "Backed up ${count} stack(s); ${failed} failed."
+            return 1
+        fi
+        if [[ "${dry_run:-0}" == "1" ]]; then
+            _log INFO "Would back up ${count} stack(s)."
+        else
+            _log PASS "Backed up ${count} stack(s)."
+        fi
         return 0
     fi
 
@@ -1017,16 +1232,28 @@ stack_backup() {
     backup_dir="${csm_backups}/${stack_name}"
     backup_file="${backup_dir}/${stack_name}_${ts}.tar.gz"
 
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would back up stack '${cyn}$stack_name${rst}' to ${ylw}$backup_file${rst}"
+        return 0
+    fi
+
     if ! mkdir -p "$backup_dir" 2>/dev/null; then
         _log FAIL "Cannot create backup directory: ${ylw}${backup_dir}${rst}"
         [[ -w "$csm_backups" ]] || _log WARN "No write permission on ${csm_backups} (running as $(id -un))."
         return 1
     fi
+    chmod "$(_dir_mode)" "$backup_dir" 2>/dev/null || true
+    [[ "$(id -u)" -eq 0 ]] && { chown "${csm_uid}:${csm_gid}" "$csm_backups" "$backup_dir" 2>/dev/null || true; }
 
     local tar_err tar_rc=0
     # Guard mktemp: an empty tar_err would send tar's stderr to a bad redirect.
     tar_err="$(mktemp)" || _log EXIT "Unable to create a temporary file for backup diagnostics."
-    tar -czf "$backup_file" -C "$csm_dir" "$stack_name" 2>"$tar_err" || tar_rc=$?
+    # A symlinked stack directory is archived through the link, as <stack>/.
+    local member="$stack_name"
+    [[ -L "$stack_dir" ]] && member="${stack_name}/."
+    tar -czf "$backup_file" -C "$csm_dir" "$member" 2>"$tar_err" || tar_rc=$?
+    chmod "$mode_conf" "$backup_file" 2>/dev/null || true
+    [[ "$(id -u)" -eq 0 ]] && { chown "${csm_uid}:${csm_gid}" "$backup_file" 2>/dev/null || true; }
 
     if [[ "$tar_rc" -eq 0 ]]; then
         _log PASS "Backup created: ${ylw}$backup_file${rst} ($(du -h "$backup_file" 2>/dev/null | cut -f1))"
@@ -1050,53 +1277,91 @@ stack_backup() {
         _log WARN "Invalid CSM_BACKUP_MAX_AGE '${ylw}$max_age${rst}', using 30."
         max_age=30
     fi
+    max_age=$((10#$max_age))
     if (( max_age > 0 )); then
         local pruned
         pruned="$(find "$backup_dir" -maxdepth 1 -type f -name "${stack_name}_*.tar.gz" \
-            -mtime "+${max_age}" -print -delete | wc -l)"
-        (( pruned > 0 )) && _log INFO "Pruned ${ylw}$pruned${rst} backup(s) older than ${ylw}$max_age${rst} days."
+            -mtime "+${max_age}" -print -delete 2>/dev/null | wc -l)" || pruned=0
+        if (( pruned > 0 )); then
+            _log INFO "Pruned ${ylw}$pruned${rst} backup(s) older than ${ylw}$max_age${rst} days."
+        fi
     fi
+    return 0
 }
 
 stack_recreate() {
-    local stack_name stack_dir
+    local stack_name stack_dir scope_flag=""
     read -r stack_name stack_dir <<< "$(_stack_validate "${1:-}")"
 
-    _log WARN "This will delete the current stack directory and create a clean stack with the same name."
+    # The recreated stack keeps the scope its marker file records.
+    if [[ -f "$stack_dir/.swarm" ]]; then
+        scope_flag="--swarm"
+    elif [[ -f "$stack_dir/.local" ]]; then
+        scope_flag="--local"
+    fi
+
+    if [[ "$scope_flag" == "--swarm" && "$csm_cmd" == "podman" ]]; then
+        _log EXIT "'${cyn}$stack_name${rst}' is marked as a Swarm stack, which podman cannot create; nothing was changed."
+    fi
+
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would back up and delete ${ylw}$stack_dir${rst}, then create a clean stack '${cyn}$stack_name${rst}' ${scope_flag}"
+        return 0
+    fi
+
+    _log WARN "This will remove containers, BACKUP the stack, delete ${ylw}$stack_dir${rst}, and create a clean stack with the same name."
     if ! _confirm_no "Confirm RECREATE for '${cyn}$stack_name${rst}'?"; then _log INFO "Cancelled."; return 0; fi
 
-    stack_delete "$stack_name" "force"
-    stack_create "$stack_name"
+    stack_delete "$stack_name" "confirmed"
+    stack_create "$stack_name" "$scope_flag"
 }
 
+# $2 = "confirmed" skips the prompt for a caller that has already asked.
 stack_delete() {
-    local stack_name stack_dir
+    local stack_name stack_dir confirmed="${2:-}"
     read -r stack_name stack_dir <<< "$(_stack_validate "${1:-}")"
 
-    _log WARN "This will remove containers, BACKUP the stack, then PERMANENTLY DELETE '${cyn}$stack_name${rst}' and ALL data."
-    if ! _confirm_no "Confirm DELETE of ${cyn}$stack_dir${red} (with backup)?"; then
-    _log INFO "Delete operation cancelled."; return 0; fi
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would remove containers, back up, then delete stack '${cyn}$stack_name${rst}' at ${ylw}$stack_dir${rst}"
+        return 0
+    fi
 
-    stack_ops "down" "$stack_name"
-    stack_backup "$stack_name"
-        rm -rf "$stack_dir"
+    if [[ "$confirmed" != "confirmed" ]]; then
+        _log WARN "This will remove containers, BACKUP the stack, then PERMANENTLY DELETE '${cyn}$stack_name${rst}' and ALL data in its directory."
+        _log INFO "Named volumes are kept; remove them first with ${mgn}csm rm ${stack_name}${rst} if they should go too."
+        if ! _confirm_no "Confirm DELETE of ${cyn}$stack_dir${red} (with backup)?"; then
+            _log INFO "Delete operation cancelled."
+            return 0
+        fi
+    fi
+
+    _stack_teardown_or_exit "$stack_name"
+    if ! stack_backup "$stack_name"; then
+        _log EXIT "Backup failed, so '${cyn}$stack_name${rst}' was not deleted."
+    fi
+    _remove_stack_dir "$stack_dir" || return 1
     _log PASS "Stack '${cyn}$stack_name${rst}' backed up and deleted."
 }
 
 stack_purge() {
-    local target_stacks backups_deleted stack_dir d purge_all=false
+    local target_stacks stack stack_dir d name purge_all=false failed=0
     target_stacks=("$@")
-    backups_deleted=false
 
     if [[ ${#target_stacks[@]} -eq 0 ]]; then
         purge_all=true
         _log WARN "No stacks specified. Gathering ${mgn}ALL${ylw} stacks for purge."
-        if ! _confirm_no "Are you sure you want to iterate through ${ylw}ALL${red} stacks?"; then
+        # Purging every stack always asks, even with --force.
+        if ! _confirm_no "Are you sure you want to iterate through ${ylw}ALL${red} stacks?" always; then
             _log INFO "Cancelled."
             return 0
         fi
         while IFS= read -r -d '' d; do
-            target_stacks+=("$(basename "$d")")
+            name="$(basename "$d")"
+            if ! _valid_name "$name"; then
+                _log WARN "Skipping ${ylw}$d${rst}: not a valid stack name."
+                continue
+            fi
+            target_stacks+=("$name")
         done < <(_list_stack_dirs "$csm_dir")
         if [[ ${#target_stacks[@]} -eq 0 ]]; then
             _log INFO "No stacks found in ${ylw}$csm_dir${rst}."
@@ -1105,7 +1370,7 @@ stack_purge() {
 
         _log WARN "${red}This will PERMANENTLY DELETE ALL CONTAINERS AND ALL DATA${ylw} for: ${target_stacks[*]}"
         _log WARN "Backups will ${grn}NOT${ylw} be deleted — remove ${csm_backups} manually if you also want those gone."
-        if ! _confirm_no "Confirm: PURGE ALL ${#target_stacks[@]} STACKS AND THEIR DATA? This cannot be undone."; then
+        if ! _confirm_no "Confirm: PURGE ALL ${#target_stacks[@]} STACKS AND THEIR DATA? This cannot be undone." always; then
             _log INFO "Cancelled."
             return 0
         fi
@@ -1113,35 +1378,73 @@ stack_purge() {
 
     for stack in "${target_stacks[@]}"; do
         stack_dir="$(_get_stack_dir "$stack")"
-        if [[ ! -d "$stack_dir" ]]; then continue; fi
-
-        stack_ops "down" "$stack"
-        if _confirm_no "Permanently delete '${cyn}$stack${red}' folder and ${ylw}ALL${red} associated data?"; then
-            rm -rf "$stack_dir"
-        else
-            _log INFO "Skipping ${cyn}$stack${rst}."
+        if [[ ! -d "$stack_dir" ]]; then
+            _log WARN "Stack '${cyn}$stack${rst}' not found at ${ylw}$stack_dir${rst}; skipping."
             continue
         fi
 
-        # Nuclear option - delete backups. Never offered during a bulk purge-all.
+        if [[ "${dry_run:-0}" == "1" ]]; then
+            _log INFO "Would remove containers and permanently delete stack '${cyn}$stack${rst}' at ${ylw}$stack_dir${rst}"
+            continue
+        fi
+
+        if ! _confirm_no "Permanently delete '${cyn}$stack${red}' folder and ${ylw}ALL${red} data in it (named volumes are kept)?"; then
+            _log INFO "Skipping ${cyn}$stack${rst}."
+            continue
+        fi
+        _stack_teardown_or_exit "$stack"
+        if ! _remove_stack_dir "$stack_dir"; then
+            failed=1
+            continue
+        fi
+
+        # Nuclear option - delete backups. Always asked, even with --force; never offered during a bulk purge-all.
         if [[ "$purge_all" == false ]] && [[ -d "$csm_backups/$stack" ]] \
-            && _confirm_no "Also DELETE ${ylw}ALL${red} ${cyn}$stack${red} BACKUPS in ${blu}$csm_backups/$stack${red}? This is ${mgn}IRREVERSIBLE${red}!"
+            && _confirm_no "Also DELETE ${ylw}ALL${red} ${cyn}$stack${red} BACKUPS in ${blu}$csm_backups/$stack${red}? This is ${mgn}IRREVERSIBLE${red}!" always
         then
             rm -rf "$csm_backups/$stack"
-            backups_deleted=true
             _log PASS "All ${cyn}$stack${rst} backups deleted."
         fi
         _log PASS "Stack '${cyn}$stack${rst}' purged."
     done
+    return "$failed"
 }
 
 # =============================================================================
 # STACK OPERATIONS (public)
 # =============================================================================
 
-# Exports KEY=VALUE pairs from an .env file without sourcing/evaluating it.
+# Sets _expanded to $1 with $NAME / ${NAME} replaced when NAME is an earlier .env key or an
+# environment variable; "$$" and references to anything else stay literal.
+_expand_env_refs() {
+    local rest="$1" out="" ref name val
+    local re='\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)'
+    while [[ "$rest" =~ $re ]]; do
+        ref="${BASH_REMATCH[0]}"
+        name="${BASH_REMATCH[1]:-${BASH_REMATCH[2]:-}}"
+        out+="${rest%%"$ref"*}"
+        rest="${rest#*"$ref"}"
+        if [[ -z "$name" ]]; then
+            out+="$ref"
+        elif [[ "$name" == "_" ]]; then
+            out+="$ref"
+        elif [[ -v "_stack_env_map[$name]" ]]; then
+            out+="${_stack_env_map[$name]}"
+        elif val="$(printenv "$name")"; then
+            out+="$val"
+        else
+            out+="$ref"
+        fi
+    done
+    _expanded="${out}${rest}"
+}
+
+# Collects KEY=VALUE pairs from an .env file into the _stack_env array without
+# sourcing it; the pairs reach the deploy command only, never csm's own shell.
 _load_stack_env() {
-    local env_file="$1" line key value
+    local env_file="$1" line key value expand
+    declare -ga _stack_env=()
+    declare -gA _stack_env_map=()
     [[ -f "$env_file" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"                                   # strip CRLF
@@ -1153,19 +1456,34 @@ _load_stack_env() {
         fi
         key="${line%%=*}"
         value="${line#*=}"
-        if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-            # Strip one layer of surrounding quotes; never evaluate the value.
-            if [[ "$value" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
-                || [[ "$value" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
-                value="${BASH_REMATCH[1]}"
-            else
-                value="${value%%[[:space:]]#*}"                 # strip inline comment
-                value="${value%"${value##*[![:space:]]}"}"      # rtrim trailing ws
-            fi
-            export "$key=$value"
-        else
+        if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
             _log WARN "Skipping invalid variable name in ${ylw}$env_file${rst}: ${key}"
+            continue
         fi
+        # Keys that change how the deploy command itself is found or loaded are not passed on.
+        case "$key" in
+            PATH|IFS|ENV|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT)
+                _log WARN "Skipping ${key} in ${ylw}$env_file${rst}: not passed to the deploy command."
+                continue
+                ;;
+        esac
+        # Strip one layer of surrounding quotes; never evaluate the value.
+        expand=1
+        if [[ "$value" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        elif [[ "$value" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+            value="${BASH_REMATCH[1]}"
+            expand=0
+        else
+            value="${value%%[[:space:]]#*}"                 # strip inline comment
+            value="${value%"${value##*[![:space:]]}"}"      # rtrim trailing ws
+        fi
+        if [[ "$expand" == 1 && "$value" == *'$'* ]]; then
+            _expand_env_refs "$value"
+            value="$_expanded"
+        fi
+        _stack_env_map["$key"]="$value"
+        _stack_env+=("$key=$value")
     done < "$env_file"
 }
 
@@ -1182,11 +1500,15 @@ _swarm_wait_removed() {
     return 1
 }
 
-# Runs a swarm deploy; on an immutable-field failure, points the user at `csm bounce`.
+# Runs a swarm deploy with the stack's .env values exported in a subshell (readonly
+# shell names are skipped); on an immutable-field failure, points the user at `csm bounce`.
 _swarm_deploy() {
     local stack_name="$1"; shift
     local out rc
-    out="$("$@" 2>&1)" && rc=0 || rc=$?
+    out="$(
+        for _kv in "${_stack_env[@]}"; do export "$_kv" 2>/dev/null || true; done
+        exec "$@" 2>&1
+    )" && rc=0 || rc=$?
     [[ -n "$out" ]] && printf '%s\n' "$out"
     if (( rc != 0 )) && grep -qiE 'mode change is not allowed|endpoint_mode' <<<"$out"; then
         _log WARN "An immutable service field changed; an in-place update can't apply it."
@@ -1196,37 +1518,65 @@ _swarm_deploy() {
 }
 
 stack_ops() {
-    local action stack_name="" file wait_converge=false detach_flag compose_wait
+    local action stack_name="" stack_dir file="" wait_converge=false
+    local -a compose_wait=() deploy_detach=() svc_detach=(--detach=true)
     action="$1"; shift
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -w|--wait) wait_converge=true ;;
             "")        ;;
-            *)         if [[ -z "$stack_name" ]]; then stack_name="$1"; fi ;;
+            -*)        _log EXIT "Unknown option for ${action}: '${mgn}$1${rst}'" ;;
+            *)
+                if [[ -n "$stack_name" ]]; then
+                    _log EXIT "'${action}' takes one stack name; '${cyn}$stack_name${rst}' and '${cyn}$1${rst}' were both given."
+                fi
+                stack_name="$1"
+                ;;
         esac
         shift
     done
 
-    # Swarm deploys return as soon as the spec is accepted; --wait blocks until
-    # the services converge.
-    detach_flag="--detach=true"
-    compose_wait=""
-    if [[ "$wait_converge" == true ]]; then
-        detach_flag="--detach=false"
-        compose_wait="--wait"
+    _require_name "$stack_name" >/dev/null
+    stack_dir="$(_get_stack_dir "$stack_name")"
+    if [[ ! -d "$stack_dir" ]]; then
+        _log EXIT "Stack '${cyn}$stack_name${rst}' not found at ${ylw}$stack_dir${rst}"
+    fi
+    _detect_scope "$stack_name"
+
+    # Removing a swarm stack needs no compose file; every other operation does.
+    if [[ "$scope" == "swarm" && "$action" =~ ^(stop|down|remove)$ ]]; then
+        file="$(_find_compose_file "$stack_dir")" || file=""
+    else
+        file="$(_require_compose "$stack_name")"
+    fi
+    [[ "$scope" == "local" ]] && _require_compose_plugin
+
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would ${action} ${scope} stack '${cyn}$stack_name${rst}'${file:+ using ${ylw}$file${rst}}"
+        return 0
     fi
 
-    file="$(_require_compose "$stack_name")"
-    _detect_scope "$stack_name"
-    stack_dir="$(_get_stack_dir "$stack_name")"
-    [[ "$scope" == "local" ]] && _require_compose_plugin
+    # Swarm deploys return as soon as the spec is accepted; --wait blocks until
+    # the services converge. `stack deploy` has --detach from Docker CLI 26.
+    if [[ "$wait_converge" == true ]]; then
+        compose_wait=(--wait)
+        svc_detach=(--detach=false)
+    fi
+    if [[ "$scope" == "swarm" ]]; then
+        if [[ "$(docker stack deploy --help 2>/dev/null)" == *--detach* ]]; then
+            deploy_detach=(--detach=true)
+            [[ "$wait_converge" == true ]] && deploy_detach=(--detach=false)
+        elif [[ "$wait_converge" == true && "$action" =~ ^(start|up|bounce|update)$ ]]; then
+            _log WARN "--wait needs Docker CLI 26 or later for Swarm deploys; returning once Swarm accepts the spec."
+        fi
+    fi
 
     case "$action" in
         start|up)
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if _swarm_deploy "$stack_name" docker stack deploy "$detach_flag" -c "$file" "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy "${deploy_detach[@]}" -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' started."
                     else
                         _log EXIT "Failed to start Swarm stack '${cyn}$stack_name${rst}'."
@@ -1242,7 +1592,7 @@ stack_ops() {
                             fi
                             ;;
                         up)
-                            if "$csm_cmd" compose -f "$file" up -d --remove-orphans $compose_wait; then
+                            if "$csm_cmd" compose -f "$file" up -d --remove-orphans "${compose_wait[@]}"; then
                                 _log PASS "Stack '${cyn}$stack_name${rst}' is up."
                             else
                                 _log EXIT "Failed to bring up Local stack '${cyn}$stack_name${rst}'."
@@ -1255,8 +1605,9 @@ stack_ops() {
         stop|down)
             case "$scope" in
                 swarm)
+                    # Swarm has no stopped state: stop and down both remove the stack's services.
                     if docker stack rm "$stack_name"; then
-                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' stopped."
+                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' removed from the swarm (files on disk untouched)."
                     else
                         _log EXIT "Failed to stop Swarm stack '${cyn}$stack_name${rst}'."
                     fi
@@ -1303,11 +1654,27 @@ stack_ops() {
         restart)
             case "$scope" in
                 swarm)
-                    _load_stack_env "$stack_dir/.env"
-                    if _swarm_deploy "$stack_name" docker stack deploy "$detach_flag" -c "$file" "$stack_name"; then
-                        _log PASS "Swarm stack '${cyn}$stack_name${rst}' restarted."
+                    # Redeploying an unchanged spec restarts nothing, so each deployed
+                    # service is force-updated; a stack with no services is deployed.
+                    local -a svcs=()
+                    local svc svc_failed=0
+                    mapfile -t svcs < <(docker service ls --filter "label=com.docker.stack.namespace=$stack_name" -q 2>/dev/null)
+                    if [[ ${#svcs[@]} -eq 0 ]]; then
+                        _load_stack_env "$stack_dir/.env"
+                        if _swarm_deploy "$stack_name" docker stack deploy "${deploy_detach[@]}" -c "$file" "$stack_name"; then
+                            _log PASS "Swarm stack '${cyn}$stack_name${rst}' was not running; deployed."
+                        else
+                            _log EXIT "Failed to restart Swarm stack '${cyn}$stack_name${rst}'."
+                        fi
                     else
-                        _log EXIT "Failed to restart Swarm stack '${cyn}$stack_name${rst}'."
+                        for svc in "${svcs[@]}"; do
+                            docker service update --force "${svc_detach[@]}" "$svc" >/dev/null || svc_failed=1
+                        done
+                        if [[ "$svc_failed" -eq 0 ]]; then
+                            _log PASS "Swarm stack '${cyn}$stack_name${rst}' restarted (${#svcs[@]} service(s))."
+                        else
+                            _log EXIT "Failed to restart Swarm stack '${cyn}$stack_name${rst}'."
+                        fi
                     fi
                     ;;
                 local)
@@ -1328,7 +1695,7 @@ stack_ops() {
                     if ! _swarm_wait_removed "$stack_name"; then
                         _log WARN "Timed out waiting for '${cyn}$stack_name${rst}' to tear down; redeploy may fail on lingering networks."
                     fi
-                    if docker stack deploy "$detach_flag" -c "$file" "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy "${deploy_detach[@]}" -c "$file" "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' bounced (removed and redeployed)."
                     else
                         _log EXIT "Failed to bounce Swarm stack '${cyn}$stack_name${rst}'."
@@ -1336,7 +1703,7 @@ stack_ops() {
                     ;;
                 local)
                     "$csm_cmd" compose -f "$file" down || true
-                    if "$csm_cmd" compose -f "$file" up -d --remove-orphans $compose_wait; then
+                    if "$csm_cmd" compose -f "$file" up -d --remove-orphans "${compose_wait[@]}"; then
                         _log PASS "Stack '${cyn}$stack_name${rst}' bounced."
                     else
                         _log EXIT "Failed to bounce Local stack '${cyn}$stack_name${rst}'."
@@ -1348,14 +1715,14 @@ stack_ops() {
             case "$scope" in
                 swarm)
                     _load_stack_env "$stack_dir/.env"
-                    if _swarm_deploy "$stack_name" docker stack deploy "$detach_flag" -c "$file" --resolve-image=always "$stack_name"; then
+                    if _swarm_deploy "$stack_name" docker stack deploy "${deploy_detach[@]}" -c "$file" --resolve-image=always "$stack_name"; then
                         _log PASS "Swarm stack '${cyn}$stack_name${rst}' updated."
                     else
                         _log EXIT "Failed to update Swarm stack '${cyn}$stack_name${rst}'."
                     fi
                     ;;
                 local)
-                    if ( "$csm_cmd" compose -f "$file" pull && "$csm_cmd" compose -f "$file" up -d $compose_wait ); then
+                    if "$csm_cmd" compose -f "$file" pull && "$csm_cmd" compose -f "$file" up -d "${compose_wait[@]}"; then
                         _log PASS "Stack '${cyn}$stack_name${rst}' updated."
                     else
                         _log EXIT "Failed to update Local stack '${cyn}$stack_name${rst}'."
@@ -1444,8 +1811,13 @@ secret_create() {
 
     _detect_swarm || _log EXIT "Swarm must be active to create Docker secrets."
 
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would create Docker secret '${cyn}$name${rst}' and keep its value in ${ylw}$secret_file${rst}"
+        return 0
+    fi
+
     if docker secret inspect "$name" >/dev/null 2>&1; then
-        _log EXIT "Docker secret '${cyn}$name${rst}' already exists. Use 'secret-rm' first."
+        _log EXIT "Docker secret '${cyn}$name${rst}' already exists. Remove it first: ${mgn}csm secret rm ${name}${rst}"
     fi
 
     if [[ -f "$secret_file" ]]; then
@@ -1473,7 +1845,7 @@ secret_create() {
     fi
 
     local value=""
-    if ! read -r -s -p "Enter secret value for '$name': " value; then
+    if ! IFS= read -r -s -p "Enter secret value for '$name': " value; then
         printf '\n' >&2
         _log EXIT "Failed to read secret value."
     fi
@@ -1501,18 +1873,28 @@ secret_remove() {
 
     _detect_swarm || _log EXIT "Swarm must be active to remove Docker secrets."
 
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would remove Docker secret '${cyn}$name${rst}' and ${ylw}$secret_file${rst}"
+        return 0
+    fi
+
+    if ! docker secret inspect "$name" >/dev/null 2>&1 && [[ ! -f "$secret_file" ]]; then
+        _log EXIT "Docker secret '${cyn}$name${rst}' not found."
+    fi
+
     if ! _confirm_no "Remove Docker secret '${cyn}$name${rst}' and backup file?"; then
         _log INFO "Cancelled."
         return 0
     fi
 
-    if ! docker secret inspect "$name" >/dev/null 2>&1; then
-        _log EXIT "Docker secret '${cyn}$name${rst}' not found."
+    # A secret already gone from the swarm still has its backup file removed below.
+    if docker secret inspect "$name" >/dev/null 2>&1; then
+        docker secret rm "$name" \
+            && _log PASS "Docker secret '${cyn}$name${rst}' removed." \
+            || _log EXIT "Failed to remove Docker secret '${cyn}$name${rst}' (it may still be attached to a service)."
+    else
+        _log WARN "Docker secret '${cyn}$name${rst}' is not in the swarm; removing only its backup file."
     fi
-
-    docker secret rm "$name" \
-        && _log PASS "Docker secret '${cyn}$name${rst}' removed." \
-        || _log EXIT "Failed to remove Docker secret '${cyn}$name${rst}' (it may still be attached to a service)."
 
     if [[ -f "$secret_file" ]]; then
         if [[ -L "$secret_file" ]]; then _log EXIT "Refusing symlinked secret file: ${ylw}$secret_file${rst}"; fi
@@ -1524,7 +1906,10 @@ secret_remove() {
 
 secret_list() {
     _detect_swarm || _log EXIT "Swarm must be active to list Docker secrets."
-    if [[ -z "$(docker secret ls --quiet 2>/dev/null)" ]]; then
+    local ids
+    ids="$(docker secret ls --quiet 2>&1)" \
+        || _log EXIT "Could not list Docker secrets: ${ids}"
+    if [[ -z "$ids" ]]; then
         _log INFO "No Docker secrets found."
     else
         docker secret ls --format "table {{.Name}}\t{{.CreatedAt}}\t{{.UpdatedAt}}"
@@ -1541,7 +1926,7 @@ stack_info() {
     stack_name="${2:-}"
     lines="${3:-50}"
 
-    _require_name "$stack_name"
+    _require_name "$stack_name" >/dev/null
     case "$action" in
         inspect)
             file="$(_require_compose "$stack_name")"
@@ -1554,7 +1939,7 @@ stack_info() {
                     _compose_config "$file"
                     ;;
                 swarm)
-                    if _get_swarm_stacks | grep -qw "$stack_name"; then
+                    if grep -qxF -- "$stack_name" <<<"$(_get_swarm_stacks)"; then
                         _log PASS "Stack '${cyn}$stack_name${rst}' is deployed (config validated during deployment)."
                     elif _detect_compose_plugin; then
                         "$csm_cmd" compose -f "$file" config
@@ -1585,7 +1970,7 @@ stack_info() {
                         local services=()
                         while IFS= read -r svc; do
                             services+=("$svc")
-                        done < <(docker service ls --filter "name=$stack_name" --format "{{.Name}}" 2>/dev/null)
+                        done < <(docker service ls --filter "label=com.docker.stack.namespace=$stack_name" --format "{{.Name}}" 2>/dev/null)
 
                         if [[ ${#services[@]} -eq 0 ]]; then
                             _log EXIT "No services found for stack '${cyn}$stack_name${rst}'"
@@ -1642,7 +2027,10 @@ _format_tabular_data() {
     local header="$1"
     # Convert \t sequences in header to actual tabs for column alignment
     local header_with_tabs="${header//\\t/$'\t'}"
-    { printf "%s\n" "$header_with_tabs"; cat; } | column -ts $'\t' | sed -E "
+    # Without column(1) the tabs are expanded to fixed stops.
+    local -a align=(expand -t 24)
+    _check_cmd column && align=(column -ts $'\t')
+    { printf "%s\n" "$header_with_tabs"; cat; } | "${align[@]}" | sed -E "
         1 s/^.*$/${bld}&${rst}/                     # Bold Header
         2,\$ {
             s/\b(running)\b/${grn}&${rst}/g         # Color 'running' Green
@@ -1682,17 +2070,18 @@ stack_list() {
     if [[ ! -d "$csm_dir" ]]; then _log EXIT "Stacks directory not found: ${ylw}$csm_dir${rst}"; fi
 
     if [[ "$swarm_active" == true ]]; then
-        # _get_swarm_stacks is now lazy/cached — this is cheap after first fetch
+        # _get_swarm_stacks is lazy/cached — cheap after the first fetch
         swarm_stacks="$(_get_swarm_stacks)"
         _log STEP "stack_list: swarm_stacks ready ($(echo "$swarm_stacks" | wc -l) stacks)"
     fi
 
     local -a valid_stacks=()
     local -a empty_dirs=()
+    local stack_dir dir_name
 
     _log STEP "stack_list: scanning for stacks..."
     while IFS= read -r -d '' stack_dir; do
-        local dir_name; dir_name="$(basename "$stack_dir")"
+        dir_name="$(basename "$stack_dir")"
         if _find_compose_file "${stack_dir}" >/dev/null; then
             valid_stacks+=("$dir_name")
             _log STEP "stack_list: found valid stack: $dir_name"
@@ -1702,15 +2091,13 @@ stack_list() {
         fi
     done < <(_list_stack_dirs "$csm_dir" | sort -z)
 
-    local data=""
+    local data="" managed_projects=""
 
     if [[ ${#valid_stacks[@]} -gt 0 ]]; then
-        # Precompute running local projects (status) — cheap, always useful
+        # Running local projects, read from each container's compose project label.
         local running_projects=""
         running_projects="$(
-            $csm_cmd ps --filter status=running --format '{{.Labels}}' 2>/dev/null |
-            grep -o 'com\.docker\.compose\.project=[^,]*' |
-            cut -d= -f2 |
+            "$csm_cmd" ps --filter status=running --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null |
             sort -u |
             tr '\n' ' '
         )" || true
@@ -1718,48 +2105,55 @@ stack_list() {
         # Expensive port precomputes — only if user wants ports
         declare -A local_project_ports=()
         declare -A swarm_service_ports=()
+        local proj ports
         if [[ "$show_ports" == true ]]; then
-            # Bulk precompute ports for all running local projects
-            while IFS=$'\t' read -r labels ports; do
-                proj=$(grep -o 'com\.docker\.compose\.project=[^,]*' <<<"$labels" | cut -d= -f2 | head -1 || true)
-                if [[ -n "$proj" ]]; then
-                    local_project_ports[$proj]="$(clean_ports "$ports")"
-                fi
-            done < <($csm_cmd ps --filter status=running --format "{{.Labels}}\t{{.Ports}}" 2>/dev/null)
+            # Ports of every running container, joined per compose project
+            while IFS=$'\t' read -r proj ports; do
+                [[ -n "$proj" ]] || continue
+                local_project_ports[$proj]+="${local_project_ports[$proj]:+,}${ports}"
+            done < <("$csm_cmd" ps --filter status=running --format '{{.Label "com.docker.compose.project"}}\t{{.Ports}}' 2>/dev/null)
 
-            # Bulk precompute ports for Swarm services
+            # Ports of every Swarm service, joined per stack (the service's stack-namespace label)
             if [[ "$swarm_active" == true ]]; then
-                while IFS=$'\t' read -r name ports; do
-                    swarm_service_ports[$name]="$(clean_ports "$ports")"
-                done < <(docker service ls --format "{{.Name}}\t{{.Ports}}" 2>/dev/null)
+                local -A svc_stack=()
+                local svc_id stk
+                while IFS=$'\t' read -r svc_id stk; do
+                    [[ -n "$svc_id" ]] && svc_stack[$svc_id]="$stk"
+                done < <(docker service inspect --format '{{.ID}}{{"\t"}}{{index .Spec.Labels "com.docker.stack.namespace"}}' \
+                            $(docker service ls -q 2>/dev/null) 2>/dev/null || true)
+                while IFS=$'\t' read -r svc_id ports; do
+                    stk="${svc_stack[$svc_id]:-}"
+                    [[ -n "$stk" && -n "$ports" ]] || continue
+                    swarm_service_ports[$stk]+="${swarm_service_ports[$stk]:+,}${ports}"
+                done < <(docker service ls --no-trunc --format "{{.ID}}\t{{.Ports}}" 2>/dev/null)
             fi
         fi
 
+        local scope status_label project
         for dir_name in "${valid_stacks[@]}"; do
-            local stack_dir scope ports status_label
             stack_dir="${csm_dir}/${dir_name}"
+            project="$(_compose_project_name "$dir_name")"
+            managed_projects+=" ${project}"
 
-            # Determine scope
-            if [[ -f "${stack_dir}/.swarm" ]] || { [[ "$swarm_active" == "true" ]] && grep -qw "$dir_name" <<< "$swarm_stacks"; }; then
+            # Scope follows the same order as _detect_scope: podman, markers, deployed swarm stack.
+            if [[ "$csm_cmd" == "podman" || -f "${stack_dir}/.local" ]]; then
+                scope="local"
+            elif [[ -f "${stack_dir}/.swarm" ]]; then
+                scope="swarm"
+            elif [[ "$swarm_active" == "true" ]] && grep -qxF -- "$dir_name" <<< "$swarm_stacks"; then
                 scope="swarm"
             else
                 scope="local"
             fi
 
             # Determine status
+            status_label="stopped"
             if [[ "$scope" == "swarm" ]]; then
-                if <<<"$swarm_stacks" grep -qw "$dir_name"; then
+                if grep -qxF -- "$dir_name" <<< "$swarm_stacks"; then
                     status_label="running"
-                else
-                    status_label="stopped"
                 fi
-            else
-                # Check if this stack has running containers
-                if [[ " $running_projects " == *" $dir_name "* ]]; then
-                    status_label="running"
-                else
-                    status_label="stopped"
-                fi
+            elif [[ " $running_projects " == *" $project "* ]]; then
+                status_label="running"
             fi
 
             ports=""
@@ -1767,24 +2161,18 @@ stack_list() {
                 if [[ "$scope" == "swarm" ]]; then
                     ports="${swarm_service_ports[$dir_name]:-}"
                 else
-                    ports="${local_project_ports[$dir_name]:-}"
+                    ports="${local_project_ports[$project]:-}"
                 fi
+                ports="$(clean_ports "$ports")"
             fi
 
-            # Plain fields
-            local name="$dir_name"
-            local status="$status_label"
-            local scope_field="$scope"
-            local ports_field="$ports"
-
-            # Add to data
-            data+="${scope_field}"$'\t'"${name}"$'\t'"${status}"$'\t'"${ports_field}"$'\n'
+            data+="${scope}"$'\t'"${dir_name}"$'\t'"${status_label}"$'\t'"${ports}"$'\n'
         done
     fi
 
     # Add unmanaged projects (expensive — only if requested).
     if [[ "$show_unmanaged" == true ]]; then
-        local all_projects=""
+        local all_projects="" unmanaged
         all_projects="$(
             {
                 {
@@ -1797,13 +2185,9 @@ stack_list() {
             } | tr '\n' ' '
         )" || true
 
-        for proj in $all_projects; do
-            if [[ " ${valid_stacks[*]} " != *" $proj "* ]]; then
-                local scope="local (unmanaged)"
-                local status_label="unknown"
-                local ports=""
-                local name="$proj"
-                data+="${scope}"$'\t'"${name}"$'\t'"${status_label}"$'\t'"${ports}"$'\n'
+        for unmanaged in $all_projects; do
+            if [[ " ${managed_projects} " != *" $unmanaged "* ]]; then
+                data+="local (unmanaged)"$'\t'"${unmanaged}"$'\t'"unknown"$'\t'$'\n'
             fi
         done
     fi
@@ -1870,11 +2254,14 @@ stack_ps() {
                 fi
                 ;;
             swarm)
-                _detect_swarm
+                if ! _detect_swarm; then
+                    _log INFO "Swarm is not active, so swarm stack '${cyn}$stack_name${rst}' has no tasks."
+                    return 0
+                fi
                 local swarm_filter=()
                 [[ "$show_all" != true ]] && swarm_filter=(--filter "desired-state=running")
                 local swarm_ps_output
-                swarm_ps_output="$(docker stack ps "${swarm_filter[@]}" "$stack_name" 2>/dev/null)"
+                swarm_ps_output="$(docker stack ps "${swarm_filter[@]}" "$stack_name" 2>/dev/null)" || true
                 if [[ -z "$swarm_ps_output" || "$(printf '%s\n' "$swarm_ps_output" | wc -l)" -le 1 ]]; then
                     _log INFO "No running tasks for swarm stack '${cyn}$stack_name${rst}'."
                 else
@@ -1893,14 +2280,14 @@ stack_ps() {
         fi
 
         local sids
-        sids="$(docker service ls -q 2>/dev/null)"
+        sids="$(docker service ls -q 2>/dev/null)" || true
         if [[ -z "$sids" ]]; then
             _log INFO "No Swarm services found."
             return
         fi
 
         # shellcheck disable=SC2086  # word-splitting the id list is intended
-        local svc stk task rest
+        local svc stk task node rest
         declare -A _stack_of_svc=() _tasks_by_stack=()
 
         # service full-name -> stack namespace (one inspect call for all)
@@ -1910,14 +2297,14 @@ stack_ps() {
                     --format '{{.Spec.Name}}{{"\t"}}{{index .Spec.Labels "com.docker.stack.namespace"}}' \
                     $sids 2>/dev/null)
 
-        while IFS=$'\t' read -r task rest; do
+        while IFS='|' read -r task node rest; do
             [[ -n "$task" ]] || continue
             svc="${task%.*}"                               # drop .slot/.nodeid
             stk="${_stack_of_svc[$svc]:-}"
             [[ -n "$stk" ]] || stk="${svc%%_*}"            # fallback: name prefix
-            _tasks_by_stack["$stk"]+="${task}"$'\t'"${rest}"$'\n'
+            _tasks_by_stack["$stk"]+="${node}"$'\t'"${task}"$'\t'"${rest//|/$'\t'}"$'\n'
         done < <(docker service ps $sids --filter "desired-state=running" --no-trunc \
-                    --format '{{.Node}}{{"\t"}}{{.Name}}{{"\t"}}{{.DesiredState}}{{"\t"}}{{.CurrentState}}' \
+                    --format '{{.Name}}|{{.Node}}|{{.DesiredState}}|{{.CurrentState}}' \
                     2>/dev/null)
 
         if [[ ${#_tasks_by_stack[@]} -eq 0 ]]; then
@@ -1941,7 +2328,8 @@ stack_ps() {
     local ps_all_flag=()
     [[ "$show_all" == true ]] && ps_all_flag=(--all)
     local container_data
-    container_data="$("$csm_cmd" ps "${ps_all_flag[@]}" --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | sort -k2,2)"
+    container_data="$("$csm_cmd" ps "${ps_all_flag[@]}" --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | sort -k2,2)" \
+        || _log EXIT "'${csm_cmd} ps' failed; is the ${csm_cmd} daemon reachable?"
     if [[ -z "$container_data" ]]; then
         _log INFO "No running containers found."
     else
@@ -1958,91 +2346,137 @@ stack_ps() {
 
 # usage: stack_vol <stack> <list|path|shell|pull|push> [volume] [host_path]
 stack_vol() {
-    local stack action vol hostpath image full node here
+    local stack project action vol hostpath image full="" node="" here=""
     stack="$(_require_name "${1:-}")"
     action="${2:-list}"
     vol="${3:-}"
     hostpath="${4:-}"
     image="${CSM_VOL_IMAGE:-alpine:3.22}"
+    # Compose prefixes volume names with the project name; a swarm stack uses its name verbatim.
+    project="$(_compose_project_name "$stack")"
+    local prefix="$project"
+    _detect_scope "$stack"
+    [[ "$scope" == "swarm" ]] && prefix="$stack"
 
-    # Accept a short volume name or the full stack-prefixed name.
+    # Accept a short volume name or the full prefixed name.
     case "$vol" in
-        "")           ;;
-        "${stack}_"*) full="$vol" ;;
-        *)            full="${stack}_${vol}" ;;
+        "")                         ;;
+        "${prefix}_"*|"${stack}_"*) full="$vol" ;;
+        *)                          full="${prefix}_${vol}" ;;
     esac
 
     # Flag swarm stacks scheduled on another node.
     if [[ "$csm_cmd" == "docker" && "${swarm_active:-false}" == "true" ]]; then
-        node="$(docker stack ps "$stack" --filter desired-state=running --format '{{.Node}}' 2>/dev/null | head -n1)"
-        here="$(docker info -f '{{.Name}}' 2>/dev/null)"
-        if [[ -n "$node" && "$node" != "$here" ]]; then
+        node="$(docker stack ps "$stack" --filter desired-state=running --format '{{.Node}}' 2>/dev/null | head -n1)" || true
+        here="$(docker info -f '{{.Name}}' 2>/dev/null)" || true
+        if [[ -n "$node" && -n "$here" && "$node" != "$here" ]]; then
             _log WARN "Stack '${cyn}$stack${rst}' runs on '$node', not '$here' — local volume is empty or stale."
         fi
     fi
 
+    # The helper container runs with SELinux label separation off so it can use the host path.
+    local -a helper=("$csm_cmd" run --rm --security-opt label=disable)
+
     case "$action" in
         list)
             _log INFO "Volumes for '${cyn}$stack${rst}':"
-            "$csm_cmd" volume ls --format '{{.Name}}' | grep "^${stack}_" | sed 's/^/  /' || true
+            # Volumes carry their compose project (or swarm stack) as a label; unlabelled ones match by name prefix.
+            local vols=""
+            vols="$("$csm_cmd" volume ls --filter "label=com.docker.compose.project=${project}" --format '{{.Name}}' 2>/dev/null)" || true
+            if [[ "$csm_cmd" == "docker" ]]; then
+                vols+=$'\n'"$(docker volume ls --filter "label=com.docker.stack.namespace=${stack}" --format '{{.Name}}' 2>/dev/null)" || true
+            fi
+            vols="$(sed '/^$/d' <<<"$vols" | sort -u)"
+            if [[ -z "$vols" ]]; then
+                vols="$("$csm_cmd" volume ls --format '{{.Name}}' 2>/dev/null | grep "^${prefix}_")" || true
+            fi
+            [[ -n "$vols" ]] && sed 's/^/  /' <<<"$vols"
+            return 0
             ;;
+        path|shell|pull|push)
+            [[ -n "$full" ]] || _log EXIT "${action} needs a volume name. Usage: ${ylw}csm vo <stack> ${action} <vol>${rst}"
+            "$csm_cmd" volume inspect "$full" >/dev/null 2>&1 \
+                || _log EXIT "Volume '${cyn}$full${rst}' not found (see ${mgn}csm vo ${stack} list${rst})."
+            ;;
+        *) _log EXIT "Unknown volume action '${mgn}$action${rst}' (options: list, path, shell, pull, push)" ;;
+    esac
+
+    case "$action" in
         path)
-            [[ -n "$full" ]] || _log EXIT "path needs a volume name"
             "$csm_cmd" volume inspect -f '{{ .Mountpoint }}' "$full"
             ;;
         shell)
-            [[ -n "$full" ]] || _log EXIT "shell needs a volume name"
+            if [[ "${dry_run:-0}" == "1" ]]; then
+                _log INFO "Would open a shell on volume '$full' using ${image}"
+                return 0
+            fi
             _log INFO "Shell on '$full' at /data"
-            "$csm_cmd" run --rm -it -v "$full":/data -w /data "$image" sh
+            "${helper[@]}" -it -v "$full":/data -w /data "$image" sh
             ;;
         pull)
-            [[ -n "$full" && -n "$hostpath" ]] || _log EXIT "pull needs <vol> <dest-dir>"
+            [[ -n "$hostpath" ]] || _log EXIT "pull needs <vol> <dest-dir>"
+            if [[ "${dry_run:-0}" == "1" ]]; then
+                _log INFO "Would archive volume '$full' to ${hostpath%/}/${full}.tar.gz"
+                return 0
+            fi
             mkdir -p "$hostpath"
-            "$csm_cmd" run --rm -v "$full":/data:ro -v "$(realpath "$hostpath")":/out "$image" \
+            "${helper[@]}" -v "$full":/data:ro -v "$(realpath "$hostpath")":/out "$image" \
                 tar -C /data -czf "/out/${full}.tar.gz" .
             _log PASS "Wrote ${hostpath%/}/${full}.tar.gz"
             ;;
         push)
-            [[ -n "$full" && -n "$hostpath" ]] || _log EXIT "push needs <vol> <tarball>"
+            [[ -n "$hostpath" ]] || _log EXIT "push needs <vol> <tarball>"
             [[ -f "$hostpath" ]] || _log EXIT "Tarball not found: ${ylw}$hostpath${rst}"
+            if [[ "${dry_run:-0}" == "1" ]]; then
+                _log INFO "Would extract ${hostpath} over the data in volume '$full'"
+                return 0
+            fi
             _log WARN "push extracts over live data in '$full'. Stop the stack first: ${mgn}csm stop $stack${rst}"
-            if [[ "$forced_mode" != 1 ]] && ! _confirm_no "Proceed with restore into '$full'?"; then
+            if ! _confirm_no "Proceed with restore into '$full'?"; then
                 _log INFO "push cancelled."
                 return 0
             fi
-            "$csm_cmd" run --rm -v "$full":/data -v "$(realpath "$hostpath")":/in.tar.gz:ro "$image" \
+            "${helper[@]}" -v "$full":/data -v "$(realpath "$hostpath")":/in.tar.gz:ro "$image" \
                 tar -C /data -xzf /in.tar.gz
             _log PASS "Restored into '$full'"
             ;;
-        *) _log EXIT "Unknown volume action '${mgn}$action${rst}' (options: list, path, shell, pull, push)" ;;
     esac
 }
 
-# Creates a network unless it already exists: attachable overlay on an active Docker swarm, bridge otherwise.
+# Creates a network unless it already exists: attachable overlay on an active Docker swarm,
+# bridge otherwise. $2 = "internal" creates it with no route to outside networks.
 _ensure_network() {
-    local net_name="$1"
+    local net_name="$1" kind="${2:-}"
+    local -a opts=()
+    [[ "$kind" == "internal" ]] && opts=(--internal)
 
     if "$csm_cmd" network inspect "$net_name" >/dev/null 2>&1; then
         _log PASS "Network '${cyn}$net_name${rst}' exists."
+        # Swarm services attach only to swarm-scoped networks.
+        if [[ "$csm_cmd" == "docker" && "${swarm_active:-false}" == "true" ]] \
+            && [[ "$(docker network inspect -f '{{.Scope}}' "$net_name" 2>/dev/null)" == "local" ]]; then
+            _log WARN "'${cyn}$net_name${rst}' is a local bridge network, which Swarm stacks cannot use. Recreate it as an overlay: ${ylw}docker network rm ${net_name} && csm net create ${net_name}${rst}"
+        fi
         return 0
     fi
 
+    local driver_desc="bridge"
     if [[ "$csm_cmd" == "docker" && "${swarm_active:-false}" == "true" ]]; then
-        _log STEP "_ensure_network: creating attachable overlay network $net_name"
-        if "$csm_cmd" network create --driver overlay --attachable "$net_name" >/dev/null; then
-            _log PASS "Overlay network '${cyn}$net_name${rst}' created."
-        else
-            _log FAIL "Failed to create overlay network '${cyn}$net_name${rst}'."
-            return 1
-        fi
+        driver_desc="overlay"
+        opts+=(--driver overlay --attachable)
+    fi
+
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would create ${kind:+$kind }${driver_desc} network '${cyn}$net_name${rst}'"
+        return 0
+    fi
+
+    _log STEP "_ensure_network: creating ${kind:+$kind }${driver_desc} network $net_name"
+    if "$csm_cmd" network create "${opts[@]}" "$net_name" >/dev/null; then
+        _log PASS "${driver_desc^} network '${cyn}$net_name${rst}' created${kind:+ ($kind)}."
     else
-        _log STEP "_ensure_network: creating bridge network $net_name"
-        if "$csm_cmd" network create "$net_name" >/dev/null; then
-            _log PASS "Bridge network '${cyn}$net_name${rst}' created."
-        else
-            _log FAIL "Failed to create bridge network '${cyn}$net_name${rst}'."
-            return 1
-        fi
+        _log FAIL "Failed to create ${driver_desc} network '${cyn}$net_name${rst}'."
+        return 1
     fi
 }
 
@@ -2053,28 +2487,37 @@ net_info() {
     _log STEP "net_info: action=$action"
 
     case "$action" in
-        -h|--host|host)
+        -h|--host|host|h)
             printf "Host IP : %s\n" \
                 "$(curl -fsSL ifconfig.me 2>/dev/null || echo 'unavailable')"
             ;;
-        -i|--inspect|inspect)
+        -i|--inspect|inspect|i)
             "$csm_cmd" network inspect "$target"
             ;;
-        -c|--create|create|ensure)
+        -c|--create|create|ensure|c)
             # A named network creates just that one; no name ensures both configured CSM networks.
             local rc=0
             if [[ -n "${2:-}" ]]; then
-                _ensure_network "$2" || rc=1
+                local kind=""
+                [[ "$2" == "$csm_net_internal" ]] && kind="internal"
+                _ensure_network "$2" "$kind" || rc=1
             else
                 _ensure_network "$csm_net_external" || rc=1
-                _ensure_network "$csm_net_internal" || rc=1
+                _ensure_network "$csm_net_internal" internal || rc=1
             fi
             return "$rc"
             ;;
-        -l|-ls|--list|list|"")
-            "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
-                | sort \
-                | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
+        -l|-ls|--list|list|ls|l|"")
+            # Podman's network list has no scope column.
+            if [[ "$csm_cmd" == "podman" ]]; then
+                "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.ID}}" \
+                    | sort \
+                    | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"ID"
+            else
+                "$csm_cmd" network ls --format "{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.ID}}" \
+                    | sort \
+                    | _format_tabular_data "NAME"$'\t'"DRIVER"$'\t'"SCOPE"$'\t'"ID"
+            fi
             ;;
         *)
                 _log FAIL "Unknown net action: ${mgn}$action${rst}"
@@ -2108,8 +2551,12 @@ manage_config() {
             ;;
         -e|--edit|edit)
             local ucfg="${csm_configs}/user.conf"
+            if [[ "${dry_run:-0}" == "1" ]]; then
+                _log INFO "Would open ${ylw}$ucfg${rst} in ${EDITOR:-vi}"
+                return 0
+            fi
             if [[ ! -f "$ucfg" ]]; then mkdir -p "$csm_configs"; touch "$ucfg"; fi
-            "${EDITOR:-vi}" "$ucfg"
+            _run_editor "$ucfg"
             ;;
         -r|--reload|reload)
             _setup_variables
@@ -2182,8 +2629,9 @@ _tmpl_curl() {
 # True if a fetched file looks like an HTML/XML error or captive-portal page rather
 # than a manifest or compose file (neither of which ever begins with '<').
 _tmpl_looks_like_html() {
-    local f="$1" first
-    IFS= read -r first < "$f" 2>/dev/null || return 1
+    local f="$1" first=""
+    # read fails on a last line with no newline but still fills $first.
+    IFS= read -r first < "$f" 2>/dev/null || [[ -n "$first" ]] || return 1
     first="${first#"${first%%[![:space:]]*}"}"          # ltrim
     [[ "$first" == '<'* ]]
 }
@@ -2193,7 +2641,20 @@ _tmpl_looks_like_html() {
 _tmpl_sync_manifest() {
     local base cache tmp
     cache="${csm_templates}/.manifest"
+    if [[ "${dry_run:-0}" == "1" && -f "$cache" ]]; then
+        printf '%s\n' "$cache"
+        return 0
+    fi
     base="$(_tmpl_raw_base)" || { _log WARN "Could not derive the template source URL."; return 1; }
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        tmp="$(mktemp)" || return 1
+        if _tmpl_curl "${base}/manifest" "$tmp" && [[ -s "$tmp" ]] && ! _tmpl_looks_like_html "$tmp"; then
+            printf '%s\n' "$tmp"
+            return 0
+        fi
+        rm -f "$tmp"
+        return 1
+    fi
     mkdir -p "$csm_templates" 2>/dev/null || true
     # Temp inside the cache dir so the replace is an atomic same-fs rename that also
     # inherits the setgid group on system installs.
@@ -2226,11 +2687,15 @@ _tmpl_parse_manifest() {
         name="${name#"${name%%[![:space:]]*}"}"          # ltrim (ends only, so an
         name="${name%"${name##*[![:space:]]}"}"          # internal space -> rejected)
         if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-            _log WARN "Skipping invalid template name in manifest: '${name}'"
+            _log WARN "Skipping invalid template name in manifest: '$(printf '%s' "$name" | LC_ALL=C tr -cd 'A-Za-z0-9_./ -')'"
             continue
         fi
+        # Scope is one of local, swarm or any; anything else reads as any.
         scope="${scope//[[:space:]]/}"
-        [[ -n "$scope" ]] || scope="any"
+        case "$scope" in
+            local|swarm|any) ;;
+            *) scope="any" ;;
+        esac
         # Strip C0 control chars (TAB, ESC, CR, ...) so a crafted description can't
         # inject ANSI escapes or shift the tabular columns downstream.
         desc="$(printf '%s' "$desc" | tr -d '\000-\037')"
@@ -2265,14 +2730,21 @@ _tmpl_fetch() {
         return 1
     fi
     mkdir -p "$dir" || { rm -f "$tmp"; _log EXIT "Cannot create template cache dir: ${ylw}${dir}${rst}"; }
-    install -m "$mode_conf" "$tmp" "${dir}/compose.yml"
+    chmod "$(_dir_mode)" "$dir" 2>/dev/null || true
+    if ! install -m "$mode_conf" "$tmp" "${dir}/compose.yml"; then
+        rm -f "$tmp"
+        _log WARN "Could not write ${ylw}${dir}/compose.yml${rst}."
+        return 1
+    fi
     rm -f "$tmp"
 
     for f in .env README.md; do
         tmp="$(mktemp "${csm_templates}/.fetch.XXXXXX")" || continue
-        if _tmpl_curl "${base}/${name}/${f}" "$tmp" && [[ -s "$tmp" ]]; then
-            install -m "$mode_conf" "$tmp" "${dir}/${f}"
-            _log STEP "_tmpl_fetch: fetched optional ${name}/${f}"
+        # A README may open with an HTML tag; an .env never does.
+        if _tmpl_curl "${base}/${name}/${f}" "$tmp" && [[ -s "$tmp" ]] \
+            && { [[ "$f" == "README.md" ]] || ! _tmpl_looks_like_html "$tmp"; }; then
+            install -m "$mode_conf" "$tmp" "${dir}/${f}" \
+                && _log STEP "_tmpl_fetch: fetched optional ${name}/${f}"
         fi
         rm -f "$tmp"
     done
@@ -2323,9 +2795,10 @@ manage_template() {
             local base tmp
             base="$(_tmpl_raw_base)" || _log EXIT "Could not derive the template source URL."
             tmp="$(mktemp)" || _log EXIT "mktemp failed."
-            if _tmpl_curl "${base}/${tname}/compose.yml" "$tmp" && [[ -s "$tmp" ]]; then
+            if _tmpl_curl "${base}/${tname}/compose.yml" "$tmp" && [[ -s "$tmp" ]] && ! _tmpl_looks_like_html "$tmp"; then
                 _log INFO "compose.yml for template '${cyn}${tname}${rst}' (review before deploying):"
-                cat "$tmp"
+                # Control characters other than tab and newline are dropped before the text reaches the terminal.
+                LC_ALL=C tr -d '\000-\010\013-\037\177' < "$tmp" | LC_ALL=C sed 's/\xc2[\x80-\x9f]//g'
             else
                 rm -f "$tmp"
                 _log EXIT "Template '${cyn}${tname}${rst}' not found at ${CSM_TEMPLATE_SOURCE:-gitlab}."
@@ -2343,23 +2816,41 @@ manage_template() {
             fi
             ;;
         -n|--new|new|apply|run)
-            local tname="${1:-}" sname="${2:-}"
-            [[ -n "$tname" && -n "$sname" ]] || _log EXIT "Usage: csm tm new <template> <stackname>"
+            local tname="" sname="" target_scope="" arg
+            for arg in "$@"; do
+                case "$arg" in
+                    --local) target_scope="local" ;;
+                    --swarm) target_scope="swarm" ;;
+                    -*)      _log EXIT "Unknown option for tm new: '${mgn}${arg}${rst}'" ;;
+                    "")      ;;
+                    *)       if [[ -z "$tname" ]]; then tname="$arg"; elif [[ -z "$sname" ]]; then sname="$arg"; fi ;;
+                esac
+            done
+            [[ -n "$tname" && -n "$sname" ]] || _log EXIT "Usage: csm tm new <template> <stackname> [--local|--swarm]"
             _require_name "$tname" >/dev/null
             _require_name "$sname" >/dev/null
-            _log INFO "Creating stack '${cyn}${sname}${rst}' from template '${cyn}${tname}${rst}'."
-            local target_scope="local"
-            if _has_swarm_ingress; then
-                target_scope="swarm"
+            if [[ -z "$target_scope" ]]; then
+                target_scope="local"
+                if _has_swarm_ingress; then
+                    target_scope="swarm"
+                fi
             fi
+            if [[ "$target_scope" == "swarm" && "$csm_cmd" == "podman" ]]; then
+                _log EXIT "Swarm scope needs Docker; the active runtime is podman."
+            fi
+            _log INFO "Creating stack '${cyn}${sname}${rst}' from template '${cyn}${tname}${rst}'."
             _create_one_stack "$sname" "$target_scope" "$tname"
             ;;
         -u|--update|update|refresh)
             local mf
-            if ! mf="$(_tmpl_sync_manifest)"; then
-                _log EXIT "Could not refresh the template manifest from ${CSM_TEMPLATE_SOURCE:-gitlab}."
+            if [[ "${dry_run:-0}" == "1" ]]; then
+                _log INFO "Would refresh the template manifest from ${CSM_TEMPLATE_SOURCE:-gitlab}."
+            else
+                if ! mf="$(_tmpl_sync_manifest)"; then
+                    _log EXIT "Could not refresh the template manifest from ${CSM_TEMPLATE_SOURCE:-gitlab}."
+                fi
+                _log PASS "Template manifest refreshed (${ylw}${mf}${rst})."
             fi
-            _log PASS "Template manifest refreshed (${ylw}${mf}${rst})."
             # Best-effort refresh of already-cached template bodies (per-template failures warn, not fatal).
             local d n refreshed=0
             while IFS= read -r -d '' d; do
@@ -2371,7 +2862,9 @@ manage_template() {
                     refreshed=$((refreshed + 1))
                 fi
             done < <(_list_stack_dirs "$csm_templates" 2>/dev/null)
-            (( refreshed > 0 )) && _log PASS "Re-fetched ${refreshed} cached template(s)."
+            if (( refreshed > 0 )); then
+                _log PASS "Re-fetched ${refreshed} cached template(s)."
+            fi
             ;;
         -r|--remove|remove|rm|delete)
             local tname="${1:-}"
@@ -2398,7 +2891,6 @@ manage_template() {
 # =============================================================================
 
 show_info() {
-    _setup_variables
     _ensure_csm_state
 
     local tier="user"
@@ -2408,7 +2900,7 @@ show_info() {
     [[ "$csm_cmd" == "podman" ]] && runtime_label="Podman version"
 
     local runtime_version
-    runtime_version="$("$csm_cmd" --version 2>/dev/null | head -1 | sed -E 's/^[A-Za-z]+ version //')"
+    runtime_version="$("$csm_cmd" --version 2>/dev/null | head -1 | sed -E 's/^[A-Za-z]+ version //')" || true
     runtime_version="${runtime_version:-unavailable}"
 
     local daemon_note=""
@@ -2416,8 +2908,10 @@ show_info() {
 
     local compose_version="not available"
     if _detect_compose_plugin; then
-        compose_version="$("$csm_cmd" compose version --short 2>/dev/null)"
-        [[ -z "$compose_version" ]] && compose_version="$("$csm_cmd" compose version 2>/dev/null | head -1)"
+        compose_version="$("$csm_cmd" compose version --short 2>/dev/null)" || true
+        if [[ -z "$compose_version" ]]; then
+            compose_version="$("$csm_cmd" compose version 2>/dev/null | head -1)" || true
+        fi
         compose_version="${compose_version:-unknown}"
     fi
 
@@ -2432,7 +2926,12 @@ show_info() {
 
     local net_ext_status="missing (run: csm net create)" net_int_status="missing (run: csm net create)"
     "$csm_cmd" network inspect "$csm_net_external" >/dev/null 2>&1 && net_ext_status="ok"
-    "$csm_cmd" network inspect "$csm_net_internal" >/dev/null 2>&1 && net_int_status="ok"
+    # The internal network is expected to have no route to outside networks.
+    local net_int_flag
+    if net_int_flag="$("$csm_cmd" network inspect -f '{{.Internal}}' "$csm_net_internal" 2>/dev/null)"; then
+        net_int_status="ok"
+        [[ "$net_int_flag" == "true" ]] || net_int_status="ok (not internal: containers on it can reach outside networks)"
+    fi
 
     local stack_count=0 _d
     while IFS= read -r -d '' _d; do
@@ -2455,7 +2954,8 @@ show_info() {
     echo
     echo "${bld}Host${rst}"
     printf "  %-20s%s\n" "OS:" "$os_type"
-    printf "  %-20s%s\n" "Running as:" "${csm_owner} (uid ${csm_uid}, gid ${csm_gid})"
+    printf "  %-20s%s\n" "Running as:" "$(id -un) (uid $(id -u))"
+    printf "  %-20s%s\n" "Stack owner:" "${csm_owner} (uid ${csm_uid}, gid ${csm_gid})"
     echo
     echo "${bld}Stacks${rst}"
     printf "  %-20s%s  (see 'csm ls' for status)\n" "Configured:" "$stack_count"
@@ -2469,7 +2969,6 @@ show_info() {
 # =============================================================================
 
 _print_aliases() {
-    _setup_variables
     _detect_runtime
     _log STEP "_print_aliases: genssh, ctupdate, cds"
     local runtime_sock
@@ -2480,8 +2979,8 @@ _print_aliases() {
 
 # Check host and container IPs
 iphost() { echo "Host IP: \$(curl -fsSL http://ifconfig.me 2>/dev/null || wget -qO- http://ifconfig.me)"; }
-iplan() { echo "Container IP: \$(${csm_cmd} container exec -it "\${1}" curl -fsSL http://ipinfo.io 2>/dev/null || wget -qO- http://ipinfo.io)"; }
-ipvpn() { echo "Container IP: \$(${csm_cmd} container exec -it "\${1}" curl -fsSL http://ipinfo.io/ip 2>/dev/null || wget -qO- http://ipinfo.io/ip)" && \\
+iplan() { echo "Container IP: \$(${csm_cmd} container exec "\${1}" curl -fsSL http://ipinfo.io 2>/dev/null || ${csm_cmd} container exec "\${1}" wget -qO- http://ipinfo.io 2>/dev/null)"; }
+ipvpn() { echo "Container IP: \$(${csm_cmd} container exec "\${1}" curl -fsSL http://ipinfo.io/ip 2>/dev/null || ${csm_cmd} container exec "\${1}" wget -qO- http://ipinfo.io/ip 2>/dev/null)" && \\
             echo "     Host IP: \$(curl -fsSL http://ifconfig.me 2>/dev/null || wget -qO- http://ifconfig.me)"; }
 # Create encryption key
 genkey() { openssl rand -hex \${1:-32}; }
@@ -2532,46 +3031,98 @@ _core_url() {
     esac
 }
 
+# True when a downloaded core file looks like what its name says.
+_core_file_ok() {
+    local name="$1" path="$2" first=""
+    case "$name" in
+        *.sh)
+            bash -n "$path" 2>/dev/null
+            ;;
+        VERSION)
+            IFS= read -r first < "$path" || [[ -n "$first" ]] || return 1
+            [[ "$first" =~ ^[0-9]+(\.[0-9]+)+[A-Za-z0-9.+-]*$ ]]
+            ;;
+        *)
+            ! _tmpl_looks_like_html "$path"
+            ;;
+    esac
+}
+
+# Refreshes the installer, VERSION, csm.sh and scaffolds in $1 from the core repo (through sudo
+# when $1 is root-owned). $1 changes only when the installer, VERSION and csm.sh all download.
 _refresh_core_source() {
-    local repo_path="$1" f
+    local repo_path="$1" f src base stage
     local -a sources=("${CSM_CORE_SOURCE:-gitlab}")
     [[ "${CSM_CORE_SOURCE:-gitlab}" != "github" ]] && sources+=("github")
 
-    for f in install-csm.sh VERSION; do
-        local tmp base src ok=0
-        tmp="$(mktemp)"
-        for src in "${sources[@]}"; do
-            base="$(_core_url "$src" raw)" || continue
-            if curl -fsSL --max-time 15 "${base}/${f}" -o "$tmp" 2>/dev/null \
-                && [[ -s "$tmp" ]] \
-                && { [[ "$f" != *.sh ]] || bash -n "$tmp" 2>/dev/null; }; then
-                mkdir -p "$repo_path"
-                mv -f "$tmp" "${repo_path}/${f}"
-                ok=1
-                break
+    if [[ "${dry_run:-0}" == "1" ]]; then
+        _log INFO "Would refresh the CSM core files in ${repo_path} from ${sources[*]}"
+        return 0
+    fi
+
+    stage="$(mktemp -d)" || { _log WARN "csm_update: mktemp failed; using the core files already in ${repo_path}."; return 0; }
+    # Every file comes from the first source that serves the installer, VERSION and csm.sh.
+    for src in "${sources[@]}"; do
+        base="$(_core_url "$src" raw)" || continue
+        rm -f "${stage}"/*
+        for f in install-csm.sh VERSION csm.sh local.yml swarm.yml local.env swarm.env; do
+            if ! { curl -fsSL --max-time 15 "${base}/${f}" -o "${stage}/${f}" 2>/dev/null \
+                    && [[ -s "${stage}/${f}" ]] && _core_file_ok "$f" "${stage}/${f}"; }; then
+                rm -f "${stage}/${f}"
             fi
         done
-        if [[ "$ok" != 1 ]]; then
-            rm -f "$tmp"
-            _log WARN "csm_update: could not refresh ${f} from ${CSM_CORE_SOURCE:-gitlab}/github; using existing copy if present."
-        fi
+        [[ -f "${stage}/install-csm.sh" && -f "${stage}/VERSION" && -f "${stage}/csm.sh" ]] && break
     done
+
+    if [[ ! -f "${stage}/install-csm.sh" || ! -f "${stage}/VERSION" || ! -f "${stage}/csm.sh" ]]; then
+        rm -rf "$stage"
+        _log WARN "csm_update: could not download the core files from ${sources[*]}; using the copy already in ${repo_path}."
+        # The existing copy is a matched set, so the installer has nothing to fetch.
+        _core_source_fresh=1
+        return 0
+    fi
+
+    local -a priv=()
+    mkdir -p "$repo_path" 2>/dev/null || true
+    if [[ ! -w "$repo_path" && "$(id -u)" -ne 0 ]] && _check_cmd sudo; then
+        priv=(sudo)
+        "${priv[@]}" mkdir -p "$repo_path" || true
+    fi
+
+    local mode failed=0
+    for f in install-csm.sh VERSION csm.sh local.yml swarm.yml local.env swarm.env; do
+        [[ -f "${stage}/${f}" ]] || continue
+        mode="$mode_conf"
+        [[ "$f" == *.sh ]] && mode="$mode_exec"
+        "${priv[@]}" install -m "$mode" "${stage}/${f}" "${repo_path}/${f}" || failed=1
+    done
+    rm -rf "$stage"
+    if [[ "$failed" == 1 ]]; then
+        _log WARN "csm_update: could not write every core file into ${repo_path}."
+    else
+        _core_source_fresh=1
+    fi
 }
 
-csm_update() {
-    local repo_path="${CSM_REPO_PATH:-}"
-    local installer=""
-
+# Refreshes CSM_REPO_PATH (git pull, or an HTTPS download for a standalone
+# install) and sets _installer_path to the installer inside it.
+_prepare_installer() {
+    local repo_path="${CSM_REPO_PATH:-}" installer
+    _core_source_fresh=0
     if [[ -z "$repo_path" ]]; then
         _log EXIT "CSM_REPO_PATH is not set in ${ylw}user.conf${rst}. Re-run ${ylw}install-csm.sh${rst} to set it, then retry."
     fi
 
     if [[ -d "${repo_path}/.git" ]]; then
-        _log INFO "Refreshing ${ylw}${repo_path}${rst} via git pull..."
-        git -C "$repo_path" pull --ff-only \
-            || _log WARN "git pull in ${ylw}${repo_path}${rst} failed; continuing with what's currently on disk."
+        if [[ "${dry_run:-0}" == "1" ]]; then
+            _log INFO "Would refresh ${repo_path} via git pull"
+        else
+            _log INFO "Refreshing ${ylw}${repo_path}${rst} via git pull..."
+            git -C "$repo_path" pull --ff-only \
+                || _log WARN "git pull in ${ylw}${repo_path}${rst} failed; continuing with what's currently on disk."
+        fi
     else
-        _log STEP "csm_update: no git checkout at ${repo_path}; refreshing install-csm.sh/VERSION over HTTPS"
+        _log STEP "no git checkout at ${repo_path}; refreshing the core files over HTTPS"
         _refresh_core_source "$repo_path"
     fi
 
@@ -2579,12 +3130,33 @@ csm_update() {
     if [[ ! -f "$installer" ]]; then
         _log EXIT "Installer not found at ${ylw}${installer}${rst}. Verify CSM_REPO_PATH in ${ylw}user.conf${rst}."
     fi
+    _installer_path="$installer"
+}
 
-    _log INFO "Running upgrade from ${ylw}${repo_path}${rst} ..."
+# Replaces this process with the installer, passing CSM_DIR and --dry-run/--force/--debug.
+# $1 = "sudo" elevates unless already root.
+_exec_installer() {
+    local elevate="$1" installer="$2"; shift 2
+    local -a args=("$@") envs=("CSM_DIR=${csm_dir}" "CSM_SOURCE_FRESH=${_core_source_fresh:-0}")
+    [[ "${dry_run:-0}" == "1" ]] && args+=(--dry-run)
+    [[ "$forced_mode" == 1 ]] && args+=(--force)
+    [[ "${csm_debug:-0}" == "1" ]] && args+=(--debug)
+
+    if [[ "$elevate" == "sudo" && "$(id -u)" -ne 0 ]]; then
+        _check_cmd sudo || _log EXIT "This operation needs root, and sudo is not available. Run it as root."
+        exec sudo env "${envs[@]}" bash "$installer" "${args[@]}"
+    fi
+    exec env "${envs[@]}" bash "$installer" "${args[@]}"
+}
+
+csm_update() {
+    _prepare_installer
+
+    _log INFO "Running upgrade from ${ylw}$(dirname "$_installer_path")${rst} ..."
     if _is_system_install; then
-        exec sudo bash "$installer" --update --system
+        _exec_installer sudo "$_installer_path" --update --system
     else
-        exec bash "$installer" --update
+        _exec_installer "" "$_installer_path" --update
     fi
 }
 
@@ -2601,30 +3173,49 @@ csm_migrate() {
         *) _log EXIT "migrate requires a target: system or user" ;;
     esac
 
-    local repo_path="${CSM_REPO_PATH:-}"
-    if [[ -z "$repo_path" ]]; then
-        _log EXIT "CSM_REPO_PATH is not set in ${ylw}user.conf${rst}. Re-run ${ylw}install-csm.sh${rst} to set it, then retry."
+    local current="user"
+    _is_system_install && current="system"
+    if [[ "$current" == "$flag" ]]; then
+        _log INFO "Already a ${flag} install. Nothing to migrate."
+        return 0
     fi
-
-    if [[ -d "${repo_path}/.git" ]]; then
-        _log INFO "Refreshing ${ylw}${repo_path}${rst} via git pull..."
-        git -C "$repo_path" pull --ff-only \
-            || _log WARN "git pull in ${ylw}${repo_path}${rst} failed; continuing with what's currently on disk."
-    else
-        _log STEP "csm_migrate: no git checkout at ${repo_path}; refreshing install-csm.sh/VERSION over HTTPS"
-        _refresh_core_source "$repo_path"
+    # A tier change always has system on one end, so the installer runs as root.
+    if [[ "$(id -u)" -ne 0 ]] && ! _check_cmd sudo; then
+        _log EXIT "Migrating between tiers needs root, and sudo is not available. Run it as root."
     fi
+    _prepare_installer
 
-    local installer="${repo_path}/install-csm.sh"
-    if [[ ! -f "$installer" ]]; then
-        _log EXIT "Installer not found at ${ylw}${installer}${rst}. Verify CSM_REPO_PATH in ${ylw}user.conf${rst}."
+    # Running stacks are stopped here as the invoking user; the installer, running
+    # as root, does not see rootless containers.
+    _ensure_csm_state
+    local d name
+    local -a running=()
+    while IFS= read -r -d '' d; do
+        name="$(basename "$d")"
+        _valid_name "$name" || continue
+        _stack_is_running "$name" && running+=("$name")
+    done < <(_list_stack_dirs "$csm_dir")
+    if [[ ${#running[@]} -gt 0 ]]; then
+        if [[ "${dry_run:-0}" == "1" ]]; then
+            _log INFO "Would stop these running stacks before migrating: ${running[*]}"
+        else
+            _log WARN "These running stacks will be stopped before migrating: ${running[*]}"
+            if ! _confirm_no "Stop them and continue with the migration?"; then
+                _log INFO "Cancelled."
+                return 0
+            fi
+            for name in "${running[@]}"; do
+                stack_ops down "$name"
+            done
+            _log INFO "Stopped for the migration: ${running[*]}. Start each with ${mgn}csm up <stack>${rst} once it is done."
+        fi
     fi
 
     # Run under sudo whenever system is involved on either end.
     if _is_system_install || [[ "$flag" == "system" ]]; then
-        exec sudo bash "$installer" --migrate "$flag"
+        _exec_installer sudo "$_installer_path" --migrate "$flag"
     else
-        exec bash "$installer" --migrate "$flag"
+        _exec_installer "" "$_installer_path" --migrate "$flag"
     fi
 }
 
@@ -2633,7 +3224,6 @@ csm_migrate() {
 # =============================================================================
 
 show_help() {
-    _setup_variables
     cat <<EOF
 ${bld}Container Stack Manager (CSM) v-${mgn}${csm_version}${rst}
 
@@ -2663,11 +3253,14 @@ ${bld}Stack Operations:${rst}
  dn | down      | -d | --down       <stack>     Stop and remove containers (down)
  bn | bounce    | -b | --bounce     <stack>     Bring stack down then back up
  st | start          | --start      <stack>     Start stopped containers
- sp | stop           | --stop       <stack>     Stop containers without removing
- rs | restart        | --restart    <stack>     Restart containers
+ sp | stop           | --stop       <stack>     Stop containers without removing them
+                                                    (Swarm has no stopped state: removes the
+                                                    stack's services, same as down)
+ rs | restart        | --restart    <stack>     Restart containers (Swarm: force-update
+                                                    every service of the stack)
  ud | update         | --update     <stack>     Pull latest images then redeploy
- [-w|--wait] on up/bn/rs/ud                     Swarm only: block until services converge
-                                                    instead of returning once Swarm accepts
+ [-w|--wait] on up/bn/ud (and rs on Swarm)      Block until containers are running/healthy
+                                                    (local) or services converge (Swarm)
 
 ${bld}Information:${rst}
  in | inspect   | -i | --inspect    <stack>     Inspect + validate stack config
@@ -2679,12 +3272,13 @@ ${bld}Information:${rst}
                                                     omit <stack> to list all running containers (flat)
                       [-a|--all]                    No stack: list ALL containers, any status (flat)
                       [-s|--stacks]                 No stack: per-stack Swarm breakdown (running only)
- tm | template  | -t | --template   [action]    Manage app-stack templates from the configured repo
+ tm | template[s] | -t | --template [action]    Manage app-stack templates from the configured repo
                       [ list]                   List templates from the manifest (default)
                       [ show]   <t>             Print a template's compose.yml for review
                       [ fetch]  <t>             Download a template into the local cache
                       [ new]    <t> <stack>     Create a new stack scaffolded from template <t>
-                      [ update]                 Refresh the cached template manifest
+                                [--local|--swarm]   Force scope for the new stack
+                      [ update]                 Refresh the manifest and re-download cached templates
                       [ rm]     <t>             Remove a cached template
  nt | net       | -n | --net        [action]    Network information (subcommands)
                       [-h|--host]               Display host networking info
@@ -2715,7 +3309,7 @@ ${bld}Secrets:${rst}
                       [ -r|--remove] <name>        Remove a Docker secret and its backup file
 
 ${bld}Maintenance:${rst}
- fp |                | --fix-perms    [stack]   Fix permissions on CSM dir or one stack
+ fp | fix-perms      | --fix-perms    [stack]   Fix permissions on CSM dir or one stack
                                                     Skips: appdata/ (container-owned), certs/ and
                                                     .secrets/ (set to 700/600). Run with sudo to
                                                     also fix ownership (uid:gid).
@@ -2727,11 +3321,13 @@ ${bld}Maintenance:${rst}
 ${bld}Options:${rst}
                         --debug                  Show verbose step-by-step logging, for any command
                         --dry-run                Show what would be done, for any command, without doing it
-                        --force                  Skip confirmation prompts, for any command
+                        --force                  Skip confirmation prompts, for any command.
+                                                    Still asked: purge with no stack names, and
+                                                    deleting a purged stack's backups
  al | aliases   | -a | --aliases                Print shell aliases to eval in your shell rc
  hp | help      | -h | --help                   Show this help
  vn | version   | -v | --version                Show version
-                      [-u|--update]             Re-run the installer to upgrade csm (sudo for system installs)
+                      [u|update|-u|--update]    Re-run the installer to upgrade csm (sudo for system installs)
       info           | --info                   Show CSM, runtime, and environment diagnostic info
 
 ${bld}Notes:${rst}
@@ -2754,7 +3350,6 @@ EOF
 main() {
     _color_setup
     _detect_os
-    _setup_variables
 
     # Strip long-form global modifiers from anywhere in the arg list first.
     local -a _args=()
@@ -2767,7 +3362,16 @@ main() {
             *)         _args+=("$_arg") ;;
         esac
     done
+    # A tab-completed stack directory arrives as "name/".
+    local _i
+    for _i in "${!_args[@]}"; do
+        if [[ "${_args[$_i]}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/$ ]]; then
+            _args[$_i]="${_args[$_i]%/}"
+        fi
+    done
     set -- "${_args[@]}"
+
+    _setup_variables
 
     local cmd="${1:-}"
     if [[ -z "$cmd" ]]; then show_help; exit 0; fi
@@ -2812,7 +3416,7 @@ main() {
         mg| migrate     |--migrate )    csm_migrate "${2:-}"; exit 0 ;;
         vn| version     |--version )
             case "${2:-}" in
-                -u      |--update) csm_update ;;
+                u|update|-u|--update) csm_update ;;
                 *)          echo "Container Stack Manager v-${mgn}${csm_version}${rst}" ;;
             esac
             exit 0
@@ -2821,6 +3425,15 @@ main() {
 
     _check_prereqs
     shift || true
+
+    # Commands that act on one stack refuse extra arguments.
+    case "$cmd" in
+        ed|edit|--edit|bu|backup|--backup|rc|recreate|--recreate|dt|delete|--delete|fp|fix-perms|--fix-perms)
+            if [[ $# -gt 1 ]]; then
+                _log EXIT "'${cmd}' takes one stack name; got: $*"
+            fi
+            ;;
+    esac
 
     case "$cmd" in
         cr|create   |--create)      stack_create            "$@" ;;
@@ -2846,9 +3459,9 @@ main() {
         vo|volume   |--volume)      stack_vol               "$@" ;;
         nt|net      |--net)         net_info                "$@" ;;
         cg|config   |--config)      manage_config           "$@" ;;
-        tm|template |--template)    manage_template         "$@" ;;
+        tm|template|templates|--template|--templates) manage_template "$@" ;;
         sc|secret   |--secret)      secret_dispatch         "$@" ;;
-        fp          |--fix-perms)   stack_fix_perms         "$@" ;;
+        fp|fix-perms|--fix-perms)   stack_fix_perms         "$@" ;;
         *) _log FAIL "Unknown command: '${mgn}$cmd${rst}'"; show_help; exit 1 ;;
     esac
 }

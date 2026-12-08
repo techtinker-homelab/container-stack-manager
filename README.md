@@ -58,7 +58,12 @@ chmod +x install-csm.sh
 `local.yml`/`swarm.yml` aren't just references — `csm create` copies whichever
 one matches the target scope verbatim as the new stack's `compose.yml`
 (currently a minimal `traefik/whoami` example). Every new stack starts from
-that file, so review and edit it before deploying.
+that file, so review and edit it before deploying. The scaffolds read
+`${var_domain}` from the stack's `.env` (set it in `local.env`/`swarm.env`),
+and `swarm.yml` only starts tasks on nodes labelled `tier=worker`.
+
+Edits to the copies in `.configs/` are kept when the installer runs again: a
+shipped file that differs from yours is saved beside it as `<name>.new`.
 
 ### Installed Environment (Post-install)
 By default (user install), CSM installs everything to `$HOME/stacks` directly. With `--system`, the root is `/srv/stacks` (accessible via `~/stacks` symlink).
@@ -104,7 +109,11 @@ csm cr my_stack --swarm   # force scope instead of auto-detecting
 Scope is auto-detected (swarm when a Swarm ingress network exists, otherwise
 local) and applies to every name in the run. It must be given as `--local` or
 `--swarm`; a bare `local`/`swarm` is rejected rather than being read as a stack
-name.
+name. Podman has no Swarm, so `--swarm` is refused when Podman is the runtime.
+
+Stack names may contain letters, digits, `_`, `.` and `-`. Compose lowercases
+the directory name and drops other characters to form its project name (`Web.App`
+becomes `webapp`); CSM matches containers and volumes by that project name.
 
 ### Edit the Compose file
 Opens the newly created `compose.yml` in your default `$EDITOR`:
@@ -149,12 +158,12 @@ csm <command> [<stack-name>] [options]
 |---|---|---|
 | `cr <stack>...` | `new`, `create`, `-c`, `--create` | Create stack directories + compose scaffolds; accepts several names at once, plus `--local`/`--swarm` to force scope |
 | `ed <stack>` | `edit`, `-e`, `--edit` | Open `compose.yml` in `$EDITOR` |
-| `rn <old> <new>` | `rename`, `-r`, `--rename` | Rename a stack directory |
+| `rn <old> <new>` | `rename`, `-r`, `--rename` | Rename a stack directory. The stack must be stopped first (its containers are tied to the old name); existing backups stay under the old name |
 | `rc <stack>` | `recreate`, `--recreate` | Delete and recreate stack from scratch (prompts) |
 | `bu [stack]` | `backup`, `--backup` | Archive stack to `.backups/` as tar.gz; omit stack to back up **ALL** stacks (prompts) |
-| `dt <stack>` | `delete`, `--delete` | Backup, remove containers, then permanently delete stack + data (prompts) |
+| `dt <stack>` | `delete`, `--delete` | Backup, remove containers, then permanently delete the stack directory and the data in it (prompts). Named volumes are kept; run `csm rm <stack>` first to remove those too |
 | `rm <stack>` | `remove`, `--remove` | Remove containers + volumes only (like `docker rm`) — leaves `appdata/` and compose files on disk untouched; **no backup, no prompt** |
-| `xx [stacks...]` | `purge`, `--purge` | Purge stacks + data (optionally nuke that stack's backups too); omit stacks to purge **ALL** (double confirms; never touches backups — delete those manually) |
+| `xx [stacks...]` | `purge`, `--purge` | Purge stacks + data without a backup (optionally nuke that stack's backups too); omit stacks to purge **ALL** (double confirms; never touches backups — delete those manually). Asks before removing any containers; named volumes are kept |
 
 ### Stack Operations
 
@@ -164,14 +173,19 @@ csm <command> [<stack-name>] [options]
 | `dn <stack>` | `down`, `-d`, `--down` | Stop and remove containers (`down`) |
 | `bn <stack>` | `bounce`, `-b`, `--bounce` | Bring stack down then back up |
 | `st <stack>` | `start`, `--start` | Start stopped containers |
-| `sp <stack>` | `stop`, `--stop` | Stop containers without removing |
-| `rs <stack>` | `restart`, `--restart` | Restart containers |
+| `sp <stack>` | `stop`, `--stop` | Stop containers without removing them. Swarm has no stopped state, so on a Swarm stack this removes the stack's services, same as `dn` |
+| `rs <stack>` | `restart`, `--restart` | Restart containers. On a Swarm stack every service is force-updated (a redeploy of an unchanged spec restarts nothing) |
 | `ud <stack>` | `update`, `--update` | Pull latest images then redeploy |
 
-`up`, `bn`, `rs`, and `ud` accept `-w`/`--wait`. On Swarm these deploy with
+Each of these commands takes exactly one stack name; extra names or unknown
+options are rejected rather than ignored.
+
+`up`, `bn`, and `ud` accept `-w`/`--wait` (and `rs` on Swarm, where it waits for the forced service updates). On Swarm these deploy with
 `--detach=false`, so the command blocks until the services converge and reports
 the real outcome instead of returning as soon as Swarm accepts the spec. Without
-it they use `--detach=true`. On local (compose) stacks the flag adds `--wait` to
+it they use `--detach=true`. (`docker stack deploy` has `--detach` from Docker
+CLI 26; on older CLIs CSM leaves the flag out and `--wait` only warns.) On local
+(compose) stacks the flag adds `--wait` to
 `compose up`, which blocks until containers are running and healthchecks pass.
 Either way a service that never becomes healthy will block until you interrupt
 it, so prefer the default in scripts and cron.
@@ -184,8 +198,8 @@ it, so prefer the default in scripts and cron.
 | `lg <stack> [n]` | `logs`, `-g`, `--logs` | Follow logs (default: last 50 lines) |
 | `ls [flags]` | `list`, `-l`, `--list` | List all stacks (default: no ports); add `p`/`ports` to show ports, `no-unmanaged` to skip unmanaged-project detection |
 | `ps [stack]` | `process`, `-p`, `--process` | Show status for `<stack>`; omit `<stack>` to list all running containers (flat). With no stack: add `-a`/`--all` for every container regardless of status (flat), or `-s`/`--stacks` for a per-stack Swarm breakdown (running only) |
-| `tm [action]` | `template`, `-t`, `--template` | Manage app-stack templates: `list` (default), `show <t>`, `fetch <t>`, `new <t> <stack>`, `update`, `rm <t>` — see [Templates](#templates) |
-| `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default), `create [name]` (create the configured CSM networks if missing, or just `<name>`; overlay on an active Swarm, bridge otherwise) |
+| `tm [action]` | `template`, `templates`, `-t`, `--template` | Manage app-stack templates: `list` (default), `show <t>`, `fetch <t>`, `new <t> <stack> [--local\|--swarm]`, `update`, `rm <t>` — see [Templates](#templates) |
+| `nt [action]` | `net`, `-n`, `--net` | Network info: `host` (host networking), `inspect <name>`, `list` (default), `create [name]` (create the configured CSM networks if missing, or just `<name>`; overlay on an active Swarm, bridge otherwise; the internal network is created with `--internal`) |
 
 ### Configuration
 
@@ -210,7 +224,7 @@ Docker exposes a created secret to a container as a file under `/run/secrets/<na
 
 | Command | Flags | Description |
 |---|---|---|
-| `fp [stack]` | `--fix-perms` | Repair permissions on `CSM_DIR` or a single stack |
+| `fp [stack]` | `fix-perms`, `--fix-perms` | Repair permissions on `CSM_DIR` or a single stack |
 | `mg <system\|user>` | `migrate`, `-m`, `--migrate` | Move this install between user (`$HOME/stacks`) and system (`/srv/stacks`) tiers via `install-csm.sh --migrate` — stops affected stacks first; sudo required for the system side. See [INSTALL.md](INSTALL.md#migrating-between-tiers). |
 
 `fix-perms` applies the correct permission model recursively:
@@ -226,7 +240,7 @@ Docker exposes a created secret to a container as a file under `/run/secrets/<na
 | `certs/*` files | `600` | Owner-only |
 | `appdata/` | **untouched** | Container-managed; `chmod` here breaks running services |
 
-Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-run`.
+Run with `sudo` to also correct ownership (`csm_uid:csm_gid`); because `sudo` usually cannot see `~/.local/bin`, a user install needs the script path: `sudo ~/stacks/.configs/csm.sh fp`. Supports `--dry-run`.
 
 ### Options
 
@@ -234,11 +248,11 @@ Run with `sudo` to also correct ownership (`csm_uid:csm_gid`). Supports `--dry-r
 |---|---|
 | `help`, `-h`, `--help` | Show help text |
 | `version`, `-v`, `--version` | Show version |
-| `-v u`, `--version update` | Re-run the installer to upgrade csm (sudo for system installs) — see [INSTALL.md](INSTALL.md#updating-csm) |
+| `-v u`, `-v -u`, `--version update` | Re-run the installer to upgrade csm (sudo for system installs) — see [INSTALL.md](INSTALL.md#updating-csm) |
 | `aliases`, `-a`, `--aliases` | Print shell aliases to eval in your shell rc |
 | `info`, `--info` | Show CSM, runtime, and environment diagnostic info (versions, install tier, Swarm state, networks, host) |
-| `--dry-run` | Show what would be done, for any command, without doing it |
-| `--force` | Skip confirmation prompts, for any command |
+| `--dry-run` | Show what would be done, for any command, without doing it. Passed on to the installer by `csm -v u` and `csm migrate` |
+| `--force` | Skip confirmation prompts, for any command. Two prompts are always asked: purging with no stack names (purge **ALL**), and deleting a purged stack's backups |
 | `--debug` | Show verbose step-by-step logging, for any command |
 
 **Notes:** Every command accepts its 2-letter code, bare long-form word, and `--long-form` interchangeably (e.g. `cr`, `create`, and `--create` are all the same command). Single-letter short flags (`-b -c -d -e -g -i -l -m -n -p -r -s -t -u`) work too, but never combine with each other (each command does one thing at a time). `-v`/`-h`/`-a` are unrelated pre-existing flags and keep their current meaning. `--dry-run`/`--force`/`--debug` remain `--long-form`-only (no bare word, so a stack literally named "force" or "debug" is never mistaken for the modifier). A single bare letter with no dash (e.g. `c` instead of `-c`) is still not recognized.
@@ -262,13 +276,13 @@ Some helpful shell aliases/functions:
 eval "$(csm --aliases)"
 ```
 
-Suggestion: add the above line to your `.bashrc`/`.zshrc` or `.profile` so these aliases are loaded in each terminal session.
+Suggestion: add the above line to your `.bashrc` or `.zshrc` so these aliases are loaded in each terminal session. The output is bash/zsh syntax, so it does not belong in `.profile`.
 
 ---
 
 ## Templates
 
-`csm templates` pulls ready-made compose stacks from a remote repository so you
+`csm templates` (short form `csm tm`) pulls ready-made compose stacks from a remote repository so you
 can scaffold a new stack from a known-good starting point instead of the bare
 `traefik/whoami` example.
 
@@ -277,12 +291,14 @@ csm tm list                     # list templates from the manifest (default acti
 csm tm show traefik             # print a template's compose.yml for review
 csm tm fetch traefik            # (re)download it into the local cache (CSM_DIR/.templates/)
 csm tm new traefik my_proxy     # create a new stack "my_proxy" from the "traefik" template
+csm tm new traefik my_proxy --local   # force the scope instead of auto-detecting
 csm tm update                   # refresh the manifest AND re-download every cached template
 csm tm rm traefik               # remove a cached template
 ```
 
 `new` fetches the template on demand if it isn't already cached, copies its
-`compose.yml` (and optional `.env`) into a fresh stack directory, substitutes
+`compose.yml` (and its `.env`, or the scope's env scaffold when the template
+ships none) into a fresh stack directory, substitutes
 the `CSM_NETWORK_PLACEHOLDER` token with your edge network, drops the scope
 marker, and applies the standard permissions — exactly like `csm create`, but
 starting from the template instead of the built-in scaffold. **Always review a
@@ -337,7 +353,7 @@ Configuration values are loaded in this order (later sources override earlier):
 
 1. **Defaults** — Built-in default values
 2. **`user.conf`** — User configuration (created during install, in `CSM_DIR/.configs/`)
-3. **An exported `CSM_*` environment variable** — wins over whatever `user.conf` has for that same key, for the current invocation only
+3. **An exported `CSM_*` environment variable** — wins over whatever `user.conf` has for that same key. `csm` uses it for the current invocation only; `install-csm.sh` also writes it back to `user.conf`
 
 In practice: once `user.conf` exists (it always does after install), it's the
 authoritative source for its keys unless you explicitly `export` an
@@ -355,7 +371,7 @@ Edit the primary file with `csm config edit`, or manually edit `CSM_DIR/.configs
 | `CSM_VERSION` | (set by installer) | CSM version |
 | `CSM_REPO_PATH` | git checkout dir, or `${CSM_CONFIGS}/.source` | Where `csm -v u`/self-update fetches/pulls from |
 | `CSM_SYSTEM_INSTALL` | `0` | `1` for a system install, `0` for user |
-| `CSM_RUNTIME` | (auto-detect) | `docker` or `podman` |
+| `CSM_RUNTIME` | (recorded by the installer) | `docker` or `podman`. `csm` uses this runtime whenever its binary is installed. Blank means auto-detect: Podman with a working `podman compose` first, then Docker |
 | `CSM_GID` | 2000 | GID for stack directory ownership |
 | `CSM_UID` | (current user) | UID for stack directory ownership |
 | `CSM_DIR` | `$HOME/stacks` (user) / `/srv/stacks` (system) | Base install directory |
@@ -364,16 +380,16 @@ Edit the primary file with `csm config edit`, or manually edit `CSM_DIR/.configs
 | `CSM_SECRETS` | `${CSM_DIR}/.secrets` | Secrets backup location |
 | `CSM_TEMPLATES` | `${CSM_DIR}/.templates` | Templates location |
 | `CSM_NET_EXTERNAL` | `external_edge` | Edge/ingress-facing network (created at install; `csm net create` recreates it if missing) |
-| `CSM_NET_INTERNAL` | `internal_only` | Internal-only network for swarm stacks (created at install; `csm net create` recreates it if missing) |
+| `CSM_NET_INTERNAL` | `internal_only` | Internal network with no route to outside networks (created with `--internal` at install; `csm net create` recreates it if missing). A network created by an earlier version is left as it is; `csm info` shows whether it is internal |
 | `CSM_NET_CIDR` | `172.20.0.0/16` | Reserved for future use — not yet applied to network creation |
 | `CSM_VOLUME_LABEL` | `csm_volume` | Reserved for future use — not yet applied to volume creation |
 | `CSM_BACKUP_MAX_AGE` | 30 | Backup retention in days (`0` = keep forever) |
-| `CSM_BACKUP_COMPRESSION` | `zip` | Backup compression format |
-| `CSM_ENV_LOCAL` | `local.env` | Local environment template filename |
-| `CSM_ENV_SWARM` | `swarm.env` | Swarm environment template filename |
-| `CSM_YML_LOCAL` | `local.yml` | Local compose scaffold filename |
-| `CSM_YML_SWARM` | `swarm.yml` | Swarm compose scaffold filename |
-| `CSM_CONF_FILE` | `user.conf` | User config filename |
+| `CSM_BACKUP_COMPRESSION` | `zip` | Reserved for future use — backups are always `tar.gz` |
+| `CSM_ENV_LOCAL` | `local.env` | File in `CSM_CONFIGS` copied as the `.env` of new local stacks |
+| `CSM_ENV_SWARM` | `swarm.env` | File in `CSM_CONFIGS` copied as the `.env` of new swarm stacks |
+| `CSM_YML_LOCAL` | `local.yml` | File in `CSM_CONFIGS` copied as the `compose.yml` of new local stacks |
+| `CSM_YML_SWARM` | `swarm.yml` | File in `CSM_CONFIGS` copied as the `compose.yml` of new swarm stacks |
+| `CSM_CONF_FILE` | `user.conf` | Fixed: `csm` always reads `user.conf` |
 | `CSM_TEMPLATE_SOURCE` | `gitlab` | Source for the templates feature: `gitlab`\|`codeberg`\|`github` |
 | `CSM_TEMPLATE_BRANCH` | `main` | Branch/ref for template fetches |
 | `CSM_TEMPLATE_REPO_NAME` | `csm_templates` | Template repository name |
