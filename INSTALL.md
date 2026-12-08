@@ -14,7 +14,7 @@ Podman for you.
 
 | Requirement | User install | System install |
 |---|---|---|
-| bash ≥ 4.2 | required | required |
+| bash ≥ 4.4 | required | required |
 | sudo or root | not needed | required |
 | `curl` | required (for the standalone bootstrap path) | required |
 
@@ -50,9 +50,12 @@ chmod +x install-csm.sh
 ./install-csm.sh
 ```
 
-Fetched files land in `CSM_REPO_PATH` (default:
-`<CSM_CONFIGS>/.source`), so later `csm -v u` self-updates keep working the
-same way as a full clone. If you're pointing at a fork or mirror, set
+Fetched files land in `<CSM_CONFIGS>/.source`, which is recorded as
+`CSM_REPO_PATH`, so later `csm -v u` self-updates keep working the same way as
+a full clone. (`CSM_REPO_PATH` is always derived: the directory the installer
+runs from when it holds `csm.sh`, otherwise that cache.) When a newer
+standalone installer is run later, the cached files are fetched again to match
+its version. If you're pointing at a fork or mirror, set
 `CSM_CORE_SOURCE` (`gitlab`|`codeberg`|`github`), `CSM_CORE_BRANCH`, and the
 matching `CSM_CORE_*_OWNER` variable before running the installer.
 
@@ -81,10 +84,10 @@ multiple local users can manage the same stacks.
 | `-h`, `--help` | Show help text |
 | `-v`, `--version` | Show installer version |
 | `-f`, `--force` | Overwrite script and config files without confirmation prompts |
-| `-d`, `--dry-run` | Show what would be done without making any changes |
+| `-d`, `--dry-run` | Show what would be done without making any changes (no runtime is installed, no service started, nothing written) |
 | `-b`, `--debug` | Enable verbose step-by-step logging |
-| `--user` | User install: `$HOME/stacks` + `~/.local/bin` (default; no sudo). Overrides any stored config. |
-| `--system` | System install: `/srv/stacks` + `/usr/local/bin` (requires sudo). Overrides any stored config. |
+| `--user` | User install: `$HOME/stacks` + `~/.local/bin` (default; no sudo). Refused when a system install exists; move it with `--migrate user`. |
+| `--system` | System install: `/srv/stacks` + `/usr/local/bin` (requires sudo). Refused when a user install exists; move it with `--migrate system`. |
 | `-m`, `--migrate <system\|user>` | Move an existing install between tiers — see [Migrating between tiers](#migrating-between-tiers) |
 | `-u`, `--update` | Update the installed `csm.sh` to the version bundled with this installer — see [Updating CSM](#updating-csm) |
 | `-r`, `--remove` | Uninstall CSM — see [Uninstalling](#uninstalling) |
@@ -109,20 +112,29 @@ force + dry-run + debug in one go.
 1. **Get the installer** (see [Getting the installer](#getting-the-installer)
    above) and make sure it's executable: `chmod +x install-csm.sh`.
 
-2. **(Optional) Customize the installation** by exporting variables before
-   running it:
+2. **(Optional) Customize the installation** by setting variables for the
+   run:
    ```bash
-   export CSM_DIR=/opt/docker    # default: $HOME/stacks (user) or /srv/stacks (system)
-   export CSM_GID=987            # default: 2000 (system install only)
-   export CSM_UID=1005           # default: current user
+   export CSM_DIR="$HOME/containers"   # default: $HOME/stacks (user) or /srv/stacks (system)
+   export CSM_UID=1005                 # default: current user
+   ./install-csm.sh
    ```
-   These only take effect for keys that aren't already saved in an existing
-   `user.conf` (see [Configuration](README.md#configuration) in the README)
-   — on a first install there's no `user.conf` yet, so they apply directly.
+   `sudo` does not pass exported variables on, so for a system install put
+   them on the `sudo` command line instead:
+   ```bash
+   sudo CSM_DIR=/opt/docker CSM_GID=987 ./install-csm.sh --system
+   ```
+   A variable set this way wins over the value saved in an existing
+   `user.conf` and is written back to it (see
+   [Configuration](README.md#configuration) in the README). `CSM_GID` only
+   matters for a system install, and an existing `docker`/`podman` group's
+   real GID always takes its place.
 
 3. **Run the installer:**
 
-   **User install** (default — installs to `$HOME/stacks`, no sudo required):
+   **User install** (default — installs to `$HOME/stacks`, no sudo required;
+   running it under `sudo` is refused because it would leave root-owned files
+   in your home):
    ```bash
    ./install-csm.sh
    ```
@@ -141,15 +153,24 @@ force + dry-run + debug in one go.
 4. **The installer will:**
    1. Detect your package manager
    2. Prompt for (or accept defaults for) `CSM_GID`, `CSM_UID`, `CSM_DIR`,
-      `CSM_RUNTIME`, the two network names, and backup retention/compression
-   3. _(System only)_ Create the runtime group (`docker` or `podman`) at the
-      configured GID if absent, and add your user to it
-   4. Detect Docker or Podman, or offer to install one if neither is found
-   5. Check that the container service is running (starting it if needed)
-   6. Create the `external_edge` and `internal_only` networks
+      `CSM_RUNTIME`, the two network names, and backup retention/compression;
+      the values you enter are used for the rest of the run
+   3. Detect Docker or Podman, or offer to install one if neither is found
+      (Docker through the get.docker.com script, Podman together with
+      `podman-compose` through the package manager), and record the runtime
+      in `CSM_RUNTIME`
+   4. _(System only)_ Create the runtime group (`docker` or `podman`) at the
+      configured GID if absent; _(both tiers)_ offer to add your user to an
+      existing runtime group
+   5. Check that the container service is running (starting it if needed);
+      for Podman this is your user's `podman.socket`
+   6. Create the `external_edge` network and the `internal_only` network
+      (the latter with `--internal`), as the user who will run `csm`
    7. Build the directory structure under `CSM_DIR`
    8. Copy core files (`csm.sh`, the compose/env templates) into `.configs/`
-      and write `user.conf`
+      and write `user.conf`. A compose/env template you have edited is kept,
+      and the shipped version is saved beside it as `<name>.new`; `-f`
+      replaces it
    9. Symlink `csm` and the short name `sm` into `/usr/local/bin` (system) or
       `~/.local/bin` (user)
    10. _(System only)_ Create the `~/stacks` convenience symlink and verify
@@ -196,12 +217,21 @@ or run the installer's update mode directly:
 
 Either path backs up the currently-installed `csm.sh` into
 `CSM_BACKUPS/csm-<timestamp>.sh` before replacing it, then refreshes the
-`csm`/`~/stacks` symlinks and updates `CSM_VERSION` in `user.conf`. If you
-installed via the standalone path (no git checkout), the update first
-refreshes `install-csm.sh`/`VERSION` over HTTPS from `CSM_CORE_SOURCE`
-(falling back to GitHub); if you cloned the repo, it does a `git pull
+`csm`/`~/stacks` symlinks and updates `CSM_VERSION` in `user.conf` (the
+version only changes when `csm.sh` was actually replaced; when the new
+`csm.sh` cannot be downloaded, the update stops and nothing changes). If you
+installed via the standalone path (no git checkout), `csm -v u` first
+downloads `install-csm.sh`, `VERSION`, `csm.sh` and the compose/env templates
+over HTTPS from `CSM_CORE_SOURCE` (falling back to GitHub) into
+`CSM_REPO_PATH`; if any of the first three cannot be downloaded, the copy
+already there is used unchanged. If you cloned the repo, it does a `git pull
 --ff-only` in `CSM_REPO_PATH` instead. Run `hash -r` (or open a new shell)
 afterward so your shell picks up the updated binary.
+
+`csm --dry-run -v u` shows what an update would do, and `--force` skips its
+prompt; both are passed on to the installer. The installer finds an existing
+install through the `csm` command link, so an install in a custom `CSM_DIR`
+is updated in place.
 
 ---
 
@@ -222,17 +252,22 @@ or directly via the installer:
 ./install-csm.sh --migrate user
 ```
 
-Migrating requires sudo whenever system is involved on either end. It will:
+Migrating requires sudo whenever system is involved on either end. Prefer
+`csm --migrate`: it stops running stacks as you before handing over to the
+installer, which matters for rootless Podman. It will:
 
-1. Stop every stack under the current `CSM_DIR` (using the currently
-   installed `csm.sh`).
-2. Warn about any stack whose compose file bind-mounts an absolute path
-   under the old `CSM_DIR` — these need a manual review after the move,
+1. Stop every running stack under the current `CSM_DIR` (using the currently
+   installed `csm.sh`) and check every installed runtime to confirm it. A
+   stack that cannot be confirmed stopped ends the migration before anything
+   moves (`--force` continues anyway).
+2. Warn about any stack whose compose file or `.env` mentions an absolute
+   path under the old `CSM_DIR` — these need a manual review after the move,
    since the path itself is moving.
 3. Move `CSM_DIR` to the new location (`mv`, preserving stack contents,
    container bind-mounts, and any container-internal ownership exactly).
-4. Re-create the runtime group, re-derive config paths, rewrite
-   `user.conf`, and refresh symlinks for the new tier.
+4. Re-derive config paths, rewrite `user.conf`, and refresh symlinks for the
+   new tier. (The target tier's runtime group is settled before the move, so
+   a problem there leaves the install where it was.)
 5. Leave stacks stopped — run `csm up <stack>` for each one once you've
    reviewed the bind-mount warnings (if any).
 
@@ -269,6 +304,10 @@ backups — use `csm --purge` beforehand if you also want those gone (see the
   your `PATH` yet; add the `export PATH=...` line from
   [Post-Installation](#post-installation) to your shell rc and restart your
   shell.
+- **`csm` uses a different runtime after updating from 1.6.0** — 1.6.0 never
+  read `CSM_RUNTIME`. The 1.6.1 installer replaces the stored value with the
+  runtime 1.6.0 was really using and prints a warning when they differ; set
+  `CSM_RUNTIME` in `user.conf` to choose a runtime explicitly.
 - **Old behavior after `csm -v u`** — run `hash -r` or open a new terminal;
   bash caches the old binary's location for the current shell session.
 - **System install commands fail without sudo** — anything that touches

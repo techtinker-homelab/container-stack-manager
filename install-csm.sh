@@ -51,6 +51,8 @@ fi
 dry_run="${DRY_RUN:-0}"
 csm_debug="${CSM_DEBUG:-0}"
 forced_mode=0
+group_membership_added=0   # set to 1 when this run adds the user to the runtime group
+core_file_stale=0          # set to 1 when csm.sh could not be refreshed and the cached copy is all there is
 system_mode=0
 remove_mode=0
 update_mode=0
@@ -72,45 +74,65 @@ user_home="${user_home:-$HOME}"
 # REQUIRED SETUP VARIABLE VALUES
 # =============================================================================
 
-# NOTE: Change these to work on your intended container host
+# Echoes the CSM_DIR of an existing install, found through the csm command link; nothing when
+# none is linked. --user/--system limit the search to that tier's link.
+_discover_csm_dir() {
+    local link target
+    local -a links=("${user_home}/.local/bin/csm" "/usr/local/bin/csm")
+    case "${system_mode_forced:-}" in
+        0) links=("${user_home}/.local/bin/csm") ;;
+        1) links=("/usr/local/bin/csm") ;;
+    esac
+    for link in "${links[@]}"; do
+        [[ -L "$link" ]] || continue
+        target="$(readlink -f "$link" 2>/dev/null)" || continue
+        if [[ "$target" == */.configs/csm.sh && -f "$target" ]]; then
+            printf '%s\n' "${target%/.configs/csm.sh}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# NOTE: Change these to work on your intended container host.
+# Every key keeps a value already set in the environment.
 var_defaults() {
-    CSM_VERSION="${csm_version:-${CSM_VERSION:-undefined}}"
+    CSM_VERSION="${CSM_VERSION:-undefined}"
     CSM_SYSTEM_INSTALL="${CSM_SYSTEM_INSTALL:-${system_mode:-0}}"
 
-    # Container runtime (docker or podman, leave blank to choose during installation)
-    CSM_RUNTIME="${CSM_RUNTIME:-docker}"
+    # Container runtime (docker or podman; blank means detect, or choose during installation)
+    CSM_RUNTIME="${CSM_RUNTIME:-}"
 
     # Stacks group and user (blank so current user id is used)
     CSM_GID="${CSM_GID:-2000}"
     CSM_UID="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
 
-    # Root directory for all stack files — default depends on install mode
-    if [[ "${system_mode:-0}" == 0 ]]; then
-        CSM_DIR="${CSM_DIR:-${user_home}/stacks}"
-    else
-        CSM_DIR="${CSM_DIR:-/srv/stacks}"
+    # Root directory for all stack files: an existing install's, else the tier default
+    if [[ -z "${CSM_DIR:-}" ]]; then
+        CSM_DIR="$(_discover_csm_dir)"
     fi
-    CSM_BACKUPS="${CSM_DIR}/.backups"
-    CSM_CONFIGS="${CSM_DIR}/.configs"
-    CSM_SECRETS="${CSM_DIR}/.secrets"
-    CSM_TEMPLATES="${CSM_DIR}/.templates"
-
-    # CSM_REPO_PATH: prefer a real checkout, fall back to a persistent cache dir.
-    if [[ -z "${CSM_REPO_PATH:-}" ]]; then
-        if [[ -d "${script_path}/.git" || -f "${script_path}/csm.sh" ]]; then
-            CSM_REPO_PATH="${script_path}"
+    if [[ -z "${CSM_DIR:-}" ]]; then
+        if [[ "${system_mode:-0}" == 0 ]]; then
+            CSM_DIR="${user_home}/stacks"
         else
-            CSM_REPO_PATH="${CSM_CONFIGS}/.source"
+            CSM_DIR="/srv/stacks"
         fi
     fi
+    CSM_BACKUPS="${CSM_BACKUPS:-${CSM_DIR}/.backups}"
+    CSM_CONFIGS="${CSM_CONFIGS:-${CSM_DIR}/.configs}"
+    CSM_SECRETS="${CSM_SECRETS:-${CSM_DIR}/.secrets}"
+    CSM_TEMPLATES="${CSM_TEMPLATES:-${CSM_DIR}/.templates}"
+
+    # CSM_REPO_PATH: a checkout beside this installer, else the source cache (see _apply_vars).
+    CSM_REPO_PATH="${CSM_REPO_PATH:-${CSM_CONFIGS}/.source}"
 
     # File templates
     CSM_CORE_FILE="csm.sh"
-    CSM_ENV_LOCAL="local.env"
-    CSM_ENV_SWARM="swarm.env"
-    CSM_YML_LOCAL="local.yml"
-    CSM_YML_SWARM="swarm.yml"
-    CSM_CONF_FILE="user.conf"
+    CSM_ENV_LOCAL="${CSM_ENV_LOCAL:-local.env}"
+    CSM_ENV_SWARM="${CSM_ENV_SWARM:-swarm.env}"
+    CSM_YML_LOCAL="${CSM_YML_LOCAL:-local.yml}"
+    CSM_YML_SWARM="${CSM_YML_SWARM:-swarm.yml}"
+    CSM_CONF_FILE="${CSM_CONF_FILE:-user.conf}"
     CSM_CORE_SOURCE="${CSM_CORE_SOURCE:-gitlab}"
     CSM_CORE_REPO_NAME="${CSM_CORE_REPO_NAME:-container-stack-manager}"
     CSM_CORE_BRANCH="${CSM_CORE_BRANCH:-main}"
@@ -119,38 +141,30 @@ var_defaults() {
     CSM_CORE_CODEBERG_OWNER="${CSM_CORE_CODEBERG_OWNER:-techtinker}"
 
     # Container orchestration settings
-    CSM_BACKUP_MAX_AGE=30
-    CSM_BACKUP_COMPRESSION="zip"
-    CSM_NET_EXTERNAL="external_edge"
-    CSM_NET_INTERNAL="internal_only"
-    CSM_NET_CIDR="172.20.0.0/16"
-    CSM_VOLUME_LABEL="csm_volume"
+    CSM_BACKUP_MAX_AGE="${CSM_BACKUP_MAX_AGE:-30}"
+    CSM_BACKUP_COMPRESSION="${CSM_BACKUP_COMPRESSION:-zip}"
+    CSM_NET_EXTERNAL="${CSM_NET_EXTERNAL:-external_edge}"
+    CSM_NET_INTERNAL="${CSM_NET_INTERNAL:-internal_only}"
+    CSM_NET_CIDR="${CSM_NET_CIDR:-172.20.0.0/16}"
+    CSM_VOLUME_LABEL="${CSM_VOLUME_LABEL:-csm_volume}"
 
     # Stack template settings
-    CSM_TEMPLATE_SOURCE="gitlab"
-    CSM_TEMPLATE_BRANCH="main"
-    CSM_TEMPLATE_REPO_NAME="csm_templates"
-    CSM_TEMPLATE_UPDATE_INTERVAL=7
-    CSM_TEMPLATE_CODEBERG_OWNER="techtinker"
-    CSM_TEMPLATE_GITHUB_OWNER='techtinker-homelab'
-    CSM_TEMPLATE_GITLAB_OWNER="techtinker"
+    CSM_TEMPLATE_SOURCE="${CSM_TEMPLATE_SOURCE:-gitlab}"
+    CSM_TEMPLATE_BRANCH="${CSM_TEMPLATE_BRANCH:-main}"
+    CSM_TEMPLATE_REPO_NAME="${CSM_TEMPLATE_REPO_NAME:-csm_templates}"
+    CSM_TEMPLATE_UPDATE_INTERVAL="${CSM_TEMPLATE_UPDATE_INTERVAL:-7}"
+    CSM_TEMPLATE_CODEBERG_OWNER="${CSM_TEMPLATE_CODEBERG_OWNER:-techtinker}"
+    CSM_TEMPLATE_GITHUB_OWNER="${CSM_TEMPLATE_GITHUB_OWNER:-techtinker-homelab}"
+    CSM_TEMPLATE_GITLAB_OWNER="${CSM_TEMPLATE_GITLAB_OWNER:-techtinker}"
 
-    # Folders list to be created
-    declare -ga dirs_list=(
-        "${CSM_DIR}"        # "/srv/stacks"
-        "${CSM_BACKUPS}"    # "/srv/stacks/.backups"
-        "${CSM_CONFIGS}"    # "/srv/stacks/.configs"
-        "${CSM_SECRETS}"    # "/srv/stacks/.secrets"
-        "${CSM_TEMPLATES}"  # "/srv/stacks/.templates"
-    )
-
-    # Files list to be copied or created
+    # Files copied from the core repo into .configs. The names are fixed: they
+    # are what the repo ships.
     declare -ga file_list=(
-        "${CSM_ENV_LOCAL}"  # "local.env"
-        "${CSM_ENV_SWARM}"  # "swarm.env"
-        "${CSM_YML_LOCAL}"  # "local.yml"
-        "${CSM_YML_SWARM}"  # "swarm.yml"
-        "${CSM_CORE_FILE}"  # "csm.sh"
+        "local.env"
+        "swarm.env"
+        "local.yml"
+        "swarm.yml"
+        "${CSM_CORE_FILE}"
     )
 }
 
@@ -163,8 +177,9 @@ _check_cmd() {
 }
 
 # Echoes NUL-delimited paths of top-level stack directories under $1 (excludes dotdirs).
+# -L counts a symlink to a directory as one, for $1 itself and for each stack.
 _list_stack_dirs() {
-    find "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
+    find -L "$1" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>/dev/null
 }
 
 # Prints the SHA-256 of a file using whichever tool is present; empty if none.
@@ -390,7 +405,11 @@ _write_conf() {
         return 0
     fi
 
-    mkdir -p "$(dirname "$file_path")"
+    # Writes into a system install's config directory go through sudo.
+    local priv=""
+    [[ "${system_mode:-0}" == 1 ]] && priv="$var_sudo"
+
+    $priv mkdir -p "$(dirname "$file_path")"
     local temp_file
     temp_file=$(mktemp)
     local var val
@@ -404,15 +423,15 @@ _write_conf() {
         printf '%s="%s"\n' "$var" "$val" >> "$temp_file"
     done
     # mv replaces the target inode (or a planted symlink) instead of writing through it.
-    mv -f "$temp_file" "$file_path"
+    $priv mv -f "$temp_file" "$file_path"
     if [[ "${system_mode:-0}" == 1 && "$file_path" != "${user_home}/"* ]]; then
         # Root-owned system install: lock user.conf to root:root 644 ('csm --config edit' then needs sudo).
-        chown root:root "$file_path"
-        chmod 644 "$file_path"
+        $priv chown root:root "$file_path"
+        $priv chmod 644 "$file_path"
     elif [[ "${system_mode:-0}" == 1 ]]; then
         # System mode, config under the user's home: keep it user-owned.
-        chown "${csm_uid}:${csm_gid}" "$file_path"
-        chmod "$mode_conf" "$file_path"
+        $priv chown "${csm_uid}:${csm_gid}" "$file_path"
+        $priv chmod "$mode_conf" "$file_path"
     else
         chmod "$mode_conf" "$file_path"
     fi
@@ -496,9 +515,57 @@ _derive_csm_paths() {
     done
 }
 
+# True when $1 is the installer-managed source cache, <CSM_CONFIGS>/.source.
+_is_source_cache() {
+    local dir cache
+    dir="$(readlink -f "$1" 2>/dev/null)" || return 1
+    cache="$(readlink -f "${CSM_CONFIGS}/.source" 2>/dev/null)" || return 1
+    [[ -n "$dir" && "$dir" == "$cache" ]]
+}
+
+# Derives the internal csm_* values, the directory list and the command link
+# path from the current CSM_* settings.
+_apply_vars() {
+    # Core files come from a checkout beside this installer; otherwise from the source cache.
+    if [[ -f "${script_path}/${CSM_CORE_FILE}" ]] && ! _is_source_cache "$script_path"; then
+        CSM_REPO_PATH="$script_path"
+    else
+        CSM_REPO_PATH="${CSM_CONFIGS}/.source"
+    fi
+
+    csm_gid="${CSM_GID:-2000}"
+    csm_uid="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
+    csm_dir="${CSM_DIR}"
+    csm_backups="${CSM_BACKUPS}"
+    csm_configs="${CSM_CONFIGS}"
+    csm_secrets="${CSM_SECRETS}"
+    csm_templates="${CSM_TEMPLATES}"
+    csm_net_external="${CSM_NET_EXTERNAL:-external_edge}"
+    csm_net_internal="${CSM_NET_INTERNAL:-internal_only}"
+
+    # Owner/group follow the invoking user and the selected runtime unless overridden
+    csm_owner="${SUDO_USER:-$(id -un)}"
+    csm_group="${CSM_GROUP:-${csm_runtime:-docker}}"
+
+    # Folders list to be created
+    declare -ga dirs_list=(
+        "${CSM_DIR}"        # "/srv/stacks"
+        "${CSM_BACKUPS}"    # "/srv/stacks/.backups"
+        "${CSM_CONFIGS}"    # "/srv/stacks/.configs"
+        "${CSM_SECRETS}"    # "/srv/stacks/.secrets"
+        "${CSM_TEMPLATES}"  # "/srv/stacks/.templates"
+    )
+
+    # bin_link depends on install mode
+    if [[ "${system_mode:-0}" == 0 ]]; then
+        bin_link="${user_home}/.local/bin/csm"
+    else
+        bin_link="/usr/local/bin/csm"
+    fi
+}
+
 _vars_setup() {
     var_defaults
-    _detect_runtime || true
 
     # Variable order for iteration
     declare -ga csm_var_order
@@ -543,7 +610,7 @@ _vars_setup() {
     # Snapshot pre-source CSM_DIR to distinguish a stale default from an explicit custom path later.
     local _pre_source_dir="${CSM_DIR}"
 
-    # Source ${CSM_CONF_FILE} to override defaults if it exists
+    # Load ${CSM_CONF_FILE} over the defaults if it exists
     csm_user_conf="${CSM_CONFIGS}/${CSM_CONF_FILE}"
     if [[ -f "$csm_user_conf" ]]; then
         _load_conf "$csm_user_conf"
@@ -552,10 +619,42 @@ _vars_setup() {
         _log STEP "No ${CSM_CONF_FILE} found, using defaults"
     fi
 
+    # csm.sh finds its settings by the name user.conf, so the name is fixed.
+    CSM_CONF_FILE="user.conf"
+
+    # CSM_VERSION holds the installed version; csm_version is this installer's.
+    csm_installed_version="${CSM_VERSION:-undefined}"
+
+    case "${CSM_RUNTIME:-}" in
+        docker|podman|"") ;;
+        *)  _log WARN "Ignoring unsupported CSM_RUNTIME '${CSM_RUNTIME}' (expected docker or podman)."
+            CSM_RUNTIME="" ;;
+    esac
+
+    # For a user.conf from csm older than 1.6.1, CSM_RUNTIME becomes the runtime that version
+    # auto-detects, unless CSM_RUNTIME is exported for this run.
+    if [[ -f "$csm_user_conf" ]] && _version_lt "$csm_installed_version" "1.6.1" \
+        && ! declare -p CSM_RUNTIME 2>/dev/null | grep -q '^declare -x '; then
+        local _stored_runtime="${CSM_RUNTIME:-}"
+        CSM_RUNTIME="$(_csm_auto_runtime)"
+        if [[ -n "$CSM_RUNTIME" && "$CSM_RUNTIME" != "$_stored_runtime" ]]; then
+            _log WARN "csm ${csm_installed_version} has been running ${CSM_RUNTIME}, not the stored CSM_RUNTIME '${_stored_runtime}'; recording ${CSM_RUNTIME}."
+        fi
+    fi
+
+    # CSM_RUNTIME records the runtime in use; it stays blank until one is installed.
+    if _check_cmd docker; then _docker_probe; fi
+    if _detect_runtime; then
+        CSM_RUNTIME="$csm_runtime"
+    else
+        csm_runtime=""
+        csm_group="${CSM_GROUP:-docker}"
+    fi
+
     # An existing runtime group's GID is a property of the host, so it wins over
     # whatever user.conf carries.
     local _grp _live_gid
-    _grp="${CSM_GROUP:-${csm_group:-${CSM_RUNTIME:-docker}}}"
+    _grp="${CSM_GROUP:-${csm_group:-docker}}"
     _live_gid="$(_live_group_gid "$_grp")"
     if [[ -n "$_live_gid" && "$_live_gid" != "${CSM_GID:-}" ]]; then
         _log STEP "Correcting CSM_GID ${CSM_GID:-unset} -> ${_live_gid} from the existing '${_grp}' group"
@@ -584,39 +683,33 @@ _vars_setup() {
         _log STEP "Invalid CSM_TEMPLATE_UPDATE_INTERVAL: '${CSM_TEMPLATE_UPDATE_INTERVAL}', using default"
         CSM_TEMPLATE_UPDATE_INTERVAL="7"
     fi
-    # Validate CSM_DIR: must be absolute and not inside the script directory
-    if [[ -n "${CSM_DIR}" && ("${CSM_DIR}" != /* || "${CSM_DIR}" == "${script_path}"* || "${CSM_DIR}" == *"${script_file}"*) ]]; then
+    # Validate CSM_DIR: must be set, absolute, and not a checkout beside the installer or inside one
+    local _in_checkout=0
+    if [[ -f "${script_path}/${CSM_CORE_FILE}" ]] \
+        && [[ "${CSM_DIR}" == "${script_path}" || "${CSM_DIR}" == "${script_path}/"* ]]; then
+        _in_checkout=1
+    fi
+    if [[ -z "${CSM_DIR}" || "${CSM_DIR}" != /* || "$_in_checkout" == 1 ]]; then
         local _default_dir
         if [[ "${system_mode:-0}" == 0 ]]; then
             _default_dir="${user_home}/stacks"
         else
             _default_dir="/srv/stacks"
         fi
-        _log STEP "Invalid CSM_DIR: '${CSM_DIR}', using default: '${_default_dir}'"
+        _log WARN "Invalid CSM_DIR '${CSM_DIR}'; using the default: ${_default_dir}"
         CSM_DIR="$_default_dir"
     fi
 
     # Recompute derived paths from the final CSM_DIR.
     _derive_csm_paths "$_pre_source_dir"
-
-    # Map CSM_* to internal csm_* variables (with variable expansion)
-    csm_gid="${CSM_GID:-2000}"
-    csm_uid="${CSM_UID:-${SUDO_UID:-$(id -u)}}"
-    csm_dir="${CSM_DIR:-/srv/stacks}"
-    csm_installed_version="${CSM_VERSION:-undefined}"
-    CSM_VERSION="${csm_version:-undefined}"
-    csm_runtime="${CSM_RUNTIME:-docker}"
-    csm_backups="${CSM_BACKUPS}"
-    csm_configs="${CSM_CONFIGS}"
-    csm_secrets="${CSM_SECRETS}"
-    csm_templates="${CSM_TEMPLATES}"
-    csm_net_external="${CSM_NET_EXTERNAL:-external_edge}"
-    csm_net_internal="${CSM_NET_INTERNAL:-internal_only}"
+    _apply_vars
 
     # Auto-detect system vs user install (skipped if the CLI forced a tier). Resolve symlinks first.
     local _resolved_csm_dir
     _resolved_csm_dir="$(readlink -f "$csm_dir" 2>/dev/null || echo "$csm_dir")"
-    if [[ -z "$system_mode_forced" ]] && [[ "$system_mode" == 0 ]] && [[ "$_resolved_csm_dir" == /srv/* || "$_resolved_csm_dir" == /opt/* || "$_resolved_csm_dir" == /usr/* ]]; then
+    if [[ -z "$system_mode_forced" ]] && [[ "$system_mode" == 0 ]] \
+        && [[ "$_resolved_csm_dir" == /srv/* || "$_resolved_csm_dir" == /opt/* || "$_resolved_csm_dir" == /usr/* ]] \
+        && [[ "$_resolved_csm_dir" != "${user_home}/"* ]]; then
         _log STEP "Auto-detected system install from csm_dir=${csm_dir} (resolves to ${_resolved_csm_dir})"
         system_mode=1
         CSM_SYSTEM_INSTALL=1
@@ -624,18 +717,10 @@ _vars_setup() {
             _log WARN "CSM_DIR (${csm_dir}) is a symlink to ${_resolved_csm_dir} — correcting it to the real path."
             local _old_csm_dir="$csm_dir"
             CSM_DIR="$_resolved_csm_dir"
-            csm_dir="$CSM_DIR"
             _derive_csm_paths "$_old_csm_dir"
-            csm_backups="${CSM_BACKUPS}"
-            csm_configs="${CSM_CONFIGS}"
-            csm_secrets="${CSM_SECRETS}"
-            csm_templates="${CSM_TEMPLATES}"
         fi
+        _apply_vars
     fi
-
-    # Owner/group setup (runtime-dependent, so after sourcing)
-    csm_owner="${SUDO_USER:-$(id -un)}"
-    csm_group="${CSM_GROUP:-${csm_runtime:-docker}}"   # follow the selected runtime unless overridden
 
     # Set fixed values as readonly globals (mode bits and home symlink never change)
     declare -gA readonly_list=(
@@ -651,13 +736,7 @@ _vars_setup() {
         fi
     done
 
-    # bin_link depends on install mode — set as a regular global (not readonly)
-    if [[ "${system_mode:-0}" == 0 ]]; then
-        bin_link="${user_home}/.local/bin/csm"
-    else
-        bin_link="/usr/local/bin/csm"
-    fi
-    _log STEP "_vars_setup complete: runtime=${csm_runtime}, dir=${csm_dir}"
+    _log STEP "_vars_setup complete: runtime=${csm_runtime:-none}, dir=${csm_dir}"
 }
 
 _user_input() {
@@ -678,35 +757,37 @@ _user_input() {
         CSM_BACKUP_COMPRESSION
         )
 
-    # Ensure ${CSM_CONF_FILE} exists with current values if not present
-    local user_conf="${csm_user_conf}"
-    local user_conf_existed=false
-    if [[ -f "$user_conf" ]]; then
-        user_conf_existed=true
-    else
-        _log STEP "Creating ${CSM_CONF_FILE} with current values"
-        mkdir -p "$(dirname "$user_conf")"
-        _write_conf "$user_conf"
-        _log STEP "Created ${CSM_CONF_FILE} with current values"
-    fi
+    local var new cur updated=0
+    local start_dir="$CSM_DIR"
 
-    if [[ "$user_conf_existed" == true ]] && _confirm_no "Reset all values to defaults?"; then
+    if [[ -f "$csm_user_conf" ]] && _confirm_no "Reset all values to defaults?"; then
         _log STEP "_user_input: resetting to defaults"
+        # Settings return to their defaults; the install's location, tier, runtime, ids and source repo stay.
+        for var in CSM_BACKUPS CSM_CONFIGS CSM_SECRETS CSM_TEMPLATES \
+                   CSM_NET_EXTERNAL CSM_NET_INTERNAL CSM_NET_CIDR CSM_VOLUME_LABEL \
+                   CSM_BACKUP_MAX_AGE CSM_BACKUP_COMPRESSION \
+                   CSM_ENV_LOCAL CSM_ENV_SWARM CSM_YML_LOCAL CSM_YML_SWARM CSM_CONF_FILE \
+                   CSM_TEMPLATE_SOURCE CSM_TEMPLATE_BRANCH CSM_TEMPLATE_REPO_NAME CSM_TEMPLATE_UPDATE_INTERVAL \
+                   CSM_TEMPLATE_GITLAB_OWNER CSM_TEMPLATE_CODEBERG_OWNER CSM_TEMPLATE_GITHUB_OWNER; do
+            unset "$var"
+        done
         var_defaults
-        _write_conf "$user_conf"
         _log STEP "All values reset to defaults"
     fi
 
-    # Prompt for blank required configuration values
+    # Prompt for blank required configuration values. CSM_RUNTIME may be blank
+    # here: the runtime step asks which one to install.
     _log STEP "Checking for blank configuration values..."
     for var in "${csm_var_prompt[@]}"; do
+        [[ "$var" == "CSM_RUNTIME" ]] && continue
         if [[ -z "${!var}" ]]; then
-            local new=""
+            new=""
             while true; do
-                read -r -p "Required variable '${var}' is blank, enter a value: " new
+                read -r -p "Required variable '${var}' is blank, enter a value: " new \
+                    || _die "No value given for ${var} and no terminal to ask on."
                 if [[ -n "$new" ]]; then
                     new="$(_sanitize_input "$new")"
-                    declare "$var=$new"
+                    printf -v "$var" '%s' "$new"
                     _log STEP "Set ${var}=${new}"
                     break
                 fi
@@ -717,11 +798,11 @@ _user_input() {
 
     if _confirm_no "Do you want to manually edit any configuration values?"; then
         _log STEP "Press ENTER to keep the current value in brackets."
-        local var cur new updated=0
         _log STEP "Prompting for ${#csm_var_prompt[@]} variables..."
         for var in "${csm_var_prompt[@]}"; do
             cur="${!var}"
-            read -r -p "    Current value for ${cyn}${var}${rst} [${ylw}${cur}${rst}]: " new
+            new=""
+            read -r -p "    Current value for ${cyn}${var}${rst} [${ylw}${cur}${rst}]: " new || true
             if [[ -n "$new" ]]; then
                 new="$(_sanitize_input "$new")"
                 # Reject a hand-typed CSM_DIR that crosses tiers; point at --migrate instead.
@@ -736,8 +817,20 @@ _user_input() {
                         _log WARN "Use './${script_file} --migrate $( [[ "$_new_is_system" == 1 ]] && echo system || echo user )' to switch tiers instead. Keeping CSM_DIR unchanged: ${cur}"
                         continue
                     fi
+                    if [[ "$new" != /* ]]; then
+                        _log WARN "CSM_DIR must be an absolute path. Keeping CSM_DIR unchanged: ${cur}"
+                        continue
+                    fi
+                    if [[ "$new" != "$cur" && -f "${CSM_CONFIGS}/${CSM_CORE_FILE}" ]]; then
+                        _log WARN "CSM is already installed at ${cur}; this prompt does not move it. Keeping CSM_DIR unchanged."
+                        continue
+                    fi
                 fi
-                declare "$var=$new"
+                if [[ "$var" == "CSM_RUNTIME" && "$new" != "docker" && "$new" != "podman" ]]; then
+                    _log WARN "CSM_RUNTIME must be docker or podman. Keeping it unchanged: ${cur:-<detect>}"
+                    continue
+                fi
+                printf -v "$var" '%s' "$new"
                 _log STEP "Set ${var}=${new}"
                 updated=$((updated + 1))
             fi
@@ -745,8 +838,18 @@ _user_input() {
         _log STEP "Updated ${updated} values"
     fi
 
-    # Write all CSM_* variables to ${CSM_CONF_FILE}
-    _write_conf "$user_conf"
+    # The values chosen here drive the rest of this run; user.conf is written with the core files.
+    if [[ "$CSM_DIR" != "$start_dir" ]]; then
+        _derive_csm_paths "$start_dir"
+    fi
+    if _detect_runtime; then
+        if [[ -n "${CSM_RUNTIME:-}" && "$CSM_RUNTIME" != "$csm_runtime" ]]; then
+            _log WARN "CSM_RUNTIME '${CSM_RUNTIME}' is not installed; using ${csm_runtime}."
+        fi
+        CSM_RUNTIME="$csm_runtime"
+    fi
+    _apply_vars
+    csm_user_conf="${CSM_CONFIGS}/${CSM_CONF_FILE}"
 }
 
 # =============================================================================
@@ -780,9 +883,13 @@ _install_pkg() {
     if [[ -z "${pkg_mgr:-}" ]]; then _log WARN "No pkg manager - skipping: $*"; return 0; fi
     _log STEP "_install_pkg: using $pkg_mgr to install: $*"
     case "$pkg_mgr" in
-        apt|apt-get|nala)
+        apt|apt-get)
             _exec_cmd $pkg_mgr update -qq || return 1
             _exec_cmd $pkg_mgr install -y "$@" || return 1
+            ;;
+        nala)
+            _exec_cmd nala update || return 1
+            _exec_cmd nala install -y "$@" || return 1
             ;;
         dnf|yum) _exec_cmd "$pkg_mgr" install -y "$@" || return 1 ;;
         pacman) _exec_cmd $pkg_mgr -S --noconfirm "$@" || return 1 ;;
@@ -827,32 +934,46 @@ _live_group_gid() {
     esac
 }
 
+# Sets CSM_GID from the runtime's group when that group exists; a missing
+# group leaves the configured CSM_GID (default 2000) in place.
 _detect_group() {
-    curr_runtime="$1"
-    case $os_type in
-        Darwin|*BSD)
-            if dscl . -read /Groups/"$curr_runtime" >/dev/null 2>&1; then
-                CSM_GID=$(dscl . -read /Groups/"$curr_runtime" PrimaryGroupID 2>/dev/null | awk '{print $2}')
-            else
-                CSM_GID="2000"
-            fi
-            ;;
-        Linux)
-            if getent group "$curr_runtime" >/dev/null 2>&1; then
-                CSM_GID=$(getent group "$curr_runtime" | cut -d: -f3)
-            else
-                CSM_GID="2000"
-            fi
-            ;;
-    esac
+    local _gid
+    _gid="$(_live_group_gid "$1")"
+    if [[ -n "$_gid" ]]; then
+        CSM_GID="$_gid"
+    else
+        CSM_GID="${CSM_GID:-2000}"
+    fi
+}
+
+# True when version $1 sorts before version $2 ("undefined" sorts before any version).
+_version_lt() {
+    [[ "$1" == "undefined" || "$1" == "unknown" ]] && return 0
+    [[ "$1" != "$2" && "$(printf '%s\n' "$1" "$2" | sort -V | head -n1)" == "$1" ]]
+}
+
+# Echoes the runtime csm.sh picks when CSM_RUNTIME is blank: podman with a working
+# compose, else docker, else podman; nothing when neither is installed.
+_csm_auto_runtime() {
+    if _check_cmd podman && _rt_as podman compose version >/dev/null 2>&1; then
+        printf 'podman\n'
+    elif _check_cmd docker; then
+        printf 'docker\n'
+    elif _check_cmd podman; then
+        printf 'podman\n'
+    fi
 }
 
 _detect_runtime() {
     # Honor an explicitly configured runtime when its binary exists.
     if [[ "${CSM_RUNTIME:-}" == "podman" ]] && _check_cmd podman; then
-        _log STEP "Using configured runtime: podman ($(podman --version))"
+        _log STEP "Using configured runtime: podman ($(podman --version 2>/dev/null))"
         csm_runtime="podman"
         csm_group="podman"
+    elif [[ "${CSM_RUNTIME:-}" == "docker" ]] && _check_cmd docker; then
+        _log STEP "Using configured runtime: docker ($(docker --version 2>/dev/null))"
+        csm_runtime="docker"
+        csm_group="docker"
     elif _check_cmd docker; then
         _log STEP "Docker found: $(docker --version)"
         csm_runtime="docker"
@@ -915,6 +1036,10 @@ _install_runtime_one() {
     case "$runtime" in
         docker)
             _log WARN "Docker will be installed by downloading and running the get.docker.com convenience script (as root)."
+            if [[ "$forced_mode" != 1 && ! -t 0 ]]; then
+                _log WARN "Not running the Docker install script without a terminal to confirm on. Re-run interactively, or pass --force."
+                return 1
+            fi
             if [[ "$forced_mode" != 1 ]] && ! _confirm_yes "Download and run the get.docker.com install script?"; then
                 _log WARN "Docker installation declined."
                 return 1
@@ -995,6 +1120,11 @@ _install_runtime_one() {
             _log STEP "_install_podman: installing via package manager..."
             _install_pkg podman || { _log WARN "Podman installation failed."; return 1; }
             _check_cmd podman || { _log WARN "Podman installed but not on PATH."; return 1; }
+            # `podman compose` runs an external provider, installed separately.
+            if ! podman compose version >/dev/null 2>&1; then
+                _install_pkg podman-compose \
+                    || _log WARN "Could not install podman-compose. Install a compose provider (podman-compose or docker-compose) before deploying stacks."
+            fi
             _log PASS "Podman installed: $(podman --version)"
             csm_runtime="podman"
             ;;
@@ -1009,7 +1139,12 @@ _install_runtime() {
         return 0
     fi
 
-    local runtime="${1:-}"
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would install a container runtime (Docker or Podman): none was found"
+        return 0
+    fi
+
+    local runtime="${1:-${CSM_RUNTIME:-}}"
 
     while true; do
         [[ -z "$runtime" ]] && runtime="$(_choose_runtime)"
@@ -1018,6 +1153,11 @@ _install_runtime() {
         fi
 
         if _install_runtime_one "$runtime"; then
+            # The installed runtime becomes the configured one.
+            CSM_RUNTIME="$runtime"
+            _detect_runtime || csm_runtime="$runtime"
+            CSM_RUNTIME="$csm_runtime"
+            _apply_vars
             return 0
         fi
 
@@ -1025,6 +1165,9 @@ _install_runtime() {
 
         if [[ "$forced_mode" == 1 ]]; then
             _die "Runtime install failed (force mode). Update packages manually and re-run."
+        fi
+        if [[ ! -t 0 ]]; then
+            _die "Runtime install failed and there is no terminal to ask how to continue. Install Docker or Podman manually, then re-run."
         fi
 
         # Offer to elevate and refresh packages, then retry the same runtime.
@@ -1044,9 +1187,50 @@ _install_runtime() {
     done
 }
 
+# Runs a command as the invoking user when the installer runs as root through
+# sudo, with that user's runtime directory; runs it directly otherwise.
+_as_user() {
+    if [[ "$running_as_root" == true && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        sudo -u "$SUDO_USER" env "HOME=${user_home}" "XDG_RUNTIME_DIR=/run/user/$(id -u "$SUDO_USER")" "PATH=${PATH}" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Runs the container runtime the way csm will: podman as the invoking user, docker directly
+# when its socket is reachable and through sudo when it is not.
+_rt() {
+    _rt_as "$csm_runtime" "$@"
+}
+
+# Sets _docker_direct to 1 when docker is reachable without sudo, else 0; runs once.
+_docker_probe() {
+    [[ -v _docker_direct ]] && return 0
+    if [[ "$running_as_root" == true ]] || docker info >/dev/null 2>&1; then
+        _docker_direct=1
+    else
+        _docker_direct=0
+    fi
+}
+
+# Same as _rt for the runtime named by $1.
+_rt_as() {
+    local rt="$1"; shift
+    if [[ "$rt" == "podman" ]]; then
+        _as_user podman "$@"
+        return
+    fi
+    _docker_probe
+    if [[ "$_docker_direct" == 1 ]]; then
+        docker "$@"
+    else
+        $var_sudo docker "$@"
+    fi
+}
+
 _detect_swarm() {
     local swarm_state
-    swarm_state="$($var_sudo docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)"
+    swarm_state="$(_rt info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)" || true
     if [[ "$swarm_state" == "active" ]]; then return 0; else return 1; fi
 }
 
@@ -1102,7 +1286,12 @@ _configure_swarm() {
 # =============================================================================
 
 _check_service() {
-    _log STEP "_check_service: runtime=$csm_runtime"
+    _log STEP "_check_service: runtime=${csm_runtime:-none}"
+
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would check that the ${csm_runtime:-container runtime} service is running, and offer to start it"
+        return 0
+    fi
 
     # 1. Detect Init System
     local init_type="unknown"
@@ -1168,18 +1357,29 @@ _check_service() {
             ;;
         podman)
             # Podman socket logic varies wildly outside systemd
-            if [[ "$init_type" == "systemd" ]]; then
-                _log STEP "Checking Podman socket (systemd)..."
-                if _srvc_manager podman.socket status; then
-                    _log PASS "Podman socket is active."
-                    return 0
-                fi
-                _confirm_yes "Enable Podman socket?" && {
-                    $var_sudo systemctl enable --now podman.socket
-                    _log PASS "Podman socket enabled."
-                }
-            else
+            if [[ "$init_type" != "systemd" ]]; then
                 _log INFO "Podman socket management is manual on $init_type."
+                return 0
+            fi
+            # The socket belongs to whoever runs the containers: the invoking user's
+            # systemd instance for rootless podman, the system instance for root.
+            local -a sysctl=(_as_user systemctl --user)
+            local sock_hint="systemctl --user enable --now podman.socket"
+            if [[ "$running_as_root" == true && ( -z "${SUDO_USER:-}" || "${SUDO_USER}" == "root" ) ]]; then
+                sysctl=(systemctl)
+                sock_hint="systemctl enable --now podman.socket"
+            fi
+            _log STEP "Checking Podman socket (systemd)..."
+            if "${sysctl[@]}" is-active --quiet podman.socket 2>/dev/null; then
+                _log PASS "Podman socket is active."
+                return 0
+            fi
+            if _confirm_yes "Enable the Podman socket?"; then
+                if "${sysctl[@]}" enable --now podman.socket; then
+                    _log PASS "Podman socket enabled."
+                else
+                    _log WARN "Could not enable the Podman socket. Enable it later with: ${sock_hint}"
+                fi
             fi
             ;;
     esac
@@ -1225,20 +1425,29 @@ _create_runtime_group() {
                 else
                     _log INFO "Group '$csm_group' (GID $csm_gid) already exists."
                 fi
-                csm_gid=$(dscl . -read /Groups/"$csm_group" PrimaryGroupID 2>/dev/null | awk '{print $2}')
                 ;;
             Linux)
                 if ! getent group "$csm_group" >/dev/null 2>&1; then
-                    $var_sudo groupadd -g "$csm_gid" "$csm_group" \
+                    local -a _gid_opt=(-g "$csm_gid")
+                    local _holder
+                    _holder="$(getent group "$csm_gid" 2>/dev/null | cut -d: -f1)" || true
+                    if [[ -n "$_holder" && "$_holder" != "$csm_group" ]]; then
+                        _log WARN "GID ${csm_gid} belongs to group '${_holder}'; creating '${csm_group}' with the next free GID."
+                        _gid_opt=()
+                    fi
+                    $var_sudo groupadd "${_gid_opt[@]}" "$csm_group" \
                         && _log INFO "Created group '$csm_group' (GID $csm_gid)" \
                         || _die "Failed to create group '$csm_group'"
                 else
                     _log STEP "Group '$csm_group' (GID $csm_gid) already exists."
                 fi
-                csm_gid="$(getent group "$csm_group" | cut -d: -f3)"
                 ;;
             *) _die "Unsupported OS: $os_type" ;;
         esac
+        # The group's real GID replaces the configured one once the group exists.
+        local _real_gid
+        _real_gid="$(_live_group_gid "$csm_group")"
+        [[ -n "$_real_gid" ]] && csm_gid="$_real_gid"
     fi
     _log STEP "_create_runtime_group: resolved csm_gid=$csm_gid"
 }
@@ -1254,22 +1463,23 @@ _sync_group_membership() {
     _log STEP "_sync_group_membership: checking if user '$current_user' is in group '$csm_group'..."
     if ! id -nG "$current_user" 2>/dev/null | tr ' ' '\n' | grep -qxF "$csm_group"; then
         _log WARN "User '$current_user' is not in the '$csm_group' group."
-        _confirm_yes "Add '$current_user' to '$csm_group'?" && {
-            if [[ "$dry_run" == 1 ]]; then
-                _log INFO "Would add user '$current_user' to group '$csm_group'"
+        if [[ "$dry_run" == 1 ]]; then
+            _log INFO "Would offer to add user '$current_user' to group '$csm_group'"
+        elif _confirm_yes "Add '$current_user' to '$csm_group'?"; then
+            _log STEP "_sync_group_membership: running gpasswd -a $current_user $csm_group"
+            if [[ "$running_as_root" == false && -z "$var_sudo" ]]; then
+                _log WARN "Adding '$current_user' to '$csm_group' needs root; no sudo available."
+                _log INFO "  gpasswd -a ${current_user} ${csm_group}"
+            elif $var_sudo gpasswd -a "$current_user" "$csm_group"; then
+                _log PASS "Added '$current_user' to '$csm_group'. Log out and back in for this to take effect."
+                group_membership_added=1
             else
-                _log STEP "_sync_group_membership: running gpasswd -a $current_user $csm_group"
-                if [[ "$running_as_root" == false && -z "$var_sudo" ]]; then
-                    _log WARN "Adding '$current_user' to '$csm_group' needs root; no sudo available."
-                    _log INFO "  gpasswd -a ${current_user} ${csm_group}"
-                elif $var_sudo gpasswd -a "$current_user" "$csm_group"; then
-                    _log PASS "Added '$current_user' to '$csm_group'. Log out and back in for this to take effect."
-                else
-                    _log WARN "Failed to add '$current_user' to '$csm_group'. Add it manually:"
-                    _log INFO "  sudo gpasswd -a ${current_user} ${csm_group}"
-                fi
+                _log WARN "Failed to add '$current_user' to '$csm_group'. Add it manually:"
+                _log INFO "  sudo gpasswd -a ${current_user} ${csm_group}"
             fi
-        }
+        else
+            _log WARN "Without membership in '$csm_group', '$current_user' may not reach the ${csm_group} socket."
+        fi
     else
         _log PASS "User '$current_user' (UID: $csm_uid) is in the '$csm_group' group."
     fi
@@ -1296,10 +1506,12 @@ _install_dir() {
         fi
         _log STEP "Created: $tgt"
     fi
-    # Apply/correct permissions for new user dirs and re-installs with existing dirs
+    # Apply/correct permissions on user dirs and on dirs that already exist; a
+    # system install's management dirs also get the CSM owner and group.
     if [[ "${system_mode:-0}" == 0 ]]; then
         chmod "$mode" "$tgt"
     else
+        $var_sudo chown "${csm_uid}:${csm_gid}" "$tgt"
         $var_sudo chmod "$mode" "$tgt"
     fi
 }
@@ -1314,6 +1526,21 @@ _install_file() {
         _log INFO "Would create file '$tgt' (mode=$mode)"
     else
         if [[ -f "$src" ]]; then
+            # An existing scaffold or env file that differs is kept; the shipped version lands beside it as <name>.new.
+            if [[ "$tgt" != "${CSM_CORE_FILE}" && "$flag" != "-f" && "$flag" != "--force" \
+                    && -f "$dest/$tgt" ]] && ! cmp -s "$src" "$dest/$tgt"; then
+                if [[ -f "$dest/${tgt}.new" ]] && cmp -s "$src" "$dest/${tgt}.new"; then
+                    _log STEP "_install_file: kept ${tgt}; ${tgt}.new already holds the shipped version"
+                    return 0
+                fi
+                _log WARN "Keeping the existing ${dest}/${tgt} (it differs from the shipped file); the shipped version is saved as ${tgt}.new. Use --force to replace it."
+                if [[ "${system_mode:-0}" == 0 ]]; then
+                    install -m "$mode" "$src" "$dest/${tgt}.new"
+                else
+                    $var_sudo install -o "$csm_uid" -g "$csm_gid" -m "$mode" "$src" "$dest/${tgt}.new"
+                fi
+                return 0
+            fi
             _log STEP "_install_file: installing $tgt (mode=$mode)"
             if [[ "${system_mode:-0}" == 0 ]]; then
                 case "$flag" in
@@ -1372,15 +1599,23 @@ _core_url() {
     esac
 }
 
+# $1 = downloaded file, $2 = the core file name it was fetched as.
 _verify_download() {
-    local path="$1"
+    local path="$1" name="${2:-$1}" first=""
     if [[ ! -s "$path" ]]; then
-        _log WARN "_verify_download: empty download: $(basename "$path")"
+        _log WARN "_verify_download: empty download: ${name}"
         rm -f "$path"
         return 1
     fi
-    if [[ "$path" == *.sh ]] && ! bash -n "$path" 2>/dev/null; then
-        _log WARN "_verify_download: syntax check failed: $(basename "$path")"
+    if [[ "$name" == *.sh ]] && ! bash -n "$path" 2>/dev/null; then
+        _log WARN "_verify_download: syntax check failed: ${name}"
+        rm -f "$path"
+        return 1
+    fi
+    # An HTML error or sign-in page served with status 200 starts with '<'.
+    IFS= read -r first < "$path" || true
+    if [[ "${first#"${first%%[![:space:]]*}"}" == '<'* ]]; then
+        _log WARN "_verify_download: ${name} looks like an HTML page, not the file"
         rm -f "$path"
         return 1
     fi
@@ -1398,14 +1633,19 @@ _fetch_core_file() {
     local -a sources=("${CSM_CORE_SOURCE:-gitlab}")
     [[ "${CSM_CORE_SOURCE:-gitlab}" != "github" ]] && sources+=("github")
 
+    # A system install's source cache is root-owned.
+    local priv=""
+    [[ "${system_mode:-0}" == 1 ]] && priv="$var_sudo"
+
     local src base tmp
     tmp="$(mktemp)"
     for src in "${sources[@]}"; do
         base="$(_core_url "$src" raw)" || continue
         _log STEP "_fetch_core_file: trying ${src} for ${filename}"
-        if curl -fsSL --max-time 15 "${base}/${filename}" -o "$tmp" 2>/dev/null && _verify_download "$tmp"; then
-            mkdir -p "$(dirname "$dest")"
-            mv -f "$tmp" "$dest"
+        if curl -fsSL --max-time 15 "${base}/${filename}" -o "$tmp" 2>/dev/null && _verify_download "$tmp" "$filename"; then
+            $priv mkdir -p "$(dirname "$dest")"
+            $priv install -m 644 "$tmp" "$dest"
+            rm -f "$tmp"
             _log STEP "_fetch_core_file: fetched ${filename} from ${src}"
             return 0
         fi
@@ -1415,27 +1655,60 @@ _fetch_core_file() {
     return 1
 }
 
+# Fills the source cache when no checkout sits beside this installer. Only the cache is
+# ever written; it is fetched again when its VERSION differs from the installer's.
 _ensure_core_source() {
-    if [[ "$CSM_REPO_PATH" == "$script_path" ]]; then
+    core_file_stale=0
+    if [[ "$CSM_REPO_PATH" != "${CSM_CONFIGS}/.source" ]]; then
         return 0
     fi
 
     _log STEP "_ensure_core_source: populating ${CSM_REPO_PATH} from ${CSM_CORE_SOURCE:-gitlab}"
-    [[ "$dry_run" == 1 ]] || mkdir -p "$CSM_REPO_PATH"
 
-    local f
-    for f in VERSION install-csm.sh "${file_list[@]}"; do
-        [[ -f "${CSM_REPO_PATH}/${f}" ]] && continue
-        _fetch_core_file "$f" "${CSM_REPO_PATH}/${f}" \
-            || _log EXIT "Could not fetch required file '${f}' from ${CSM_CORE_SOURCE:-gitlab}/github. Check network connectivity, or set CSM_REPO_PATH to an existing checkout."
+    local cached_version="" refresh=0 from_cache=0
+    if [[ -f "${CSM_REPO_PATH}/VERSION" ]]; then
+        cached_version="$(<"${CSM_REPO_PATH}/VERSION")"
+    fi
+    if _is_source_cache "$script_path"; then
+        # Running from the cache itself: csm.sh sets CSM_SOURCE_FRESH=1 after refreshing
+        # every file; without it the files beside this installer may be older than it.
+        from_cache=1
+        [[ "${CSM_SOURCE_FRESH:-0}" == 1 ]] || refresh=1
+    elif [[ "$csm_version" != "unknown" && "$cached_version" != "$csm_version" ]]; then
+        refresh=1
+    fi
+
+    local f all_fetched=1
+    for f in install-csm.sh "${file_list[@]}"; do
+        # The installer never replaces itself while running from the cache.
+        [[ "$from_cache" == 1 && "$f" == "install-csm.sh" ]] && continue
+        [[ "$refresh" == 0 && -f "${CSM_REPO_PATH}/${f}" ]] && continue
+        if ! _fetch_core_file "$f" "${CSM_REPO_PATH}/${f}"; then
+            all_fetched=0
+            if [[ -f "${CSM_REPO_PATH}/${f}" ]]; then
+                [[ "$f" == "$CSM_CORE_FILE" ]] && core_file_stale=1
+                _log WARN "Using the cached copy of '${f}', which may be older than this installer."
+            else
+                _log EXIT "Could not fetch required file '${f}' from ${CSM_CORE_SOURCE:-gitlab}/github. Check network connectivity, or run the installer from a full checkout."
+            fi
+        fi
     done
+
+    # The cache's VERSION is written last and only beside a complete set of files.
+    if [[ "$all_fetched" == 1 ]] && [[ "$refresh" == 1 || ! -f "${CSM_REPO_PATH}/VERSION" ]]; then
+        _fetch_core_file VERSION "${CSM_REPO_PATH}/VERSION" \
+            || _log WARN "Could not record the version of the cached core files in ${CSM_REPO_PATH}."
+    fi
 }
 
 _setup_folders() {
     _log STEP "_setup_folders: initializing directory structure at ${CSM_DIR}"
 
+    # System installs share their directories through the setgid bit.
+    local dir dir_mode="$mode_exec"
+    [[ "${system_mode:-0}" == 1 ]] && dir_mode="2770"
     for dir in "${dirs_list[@]}"; do
-        _install_dir "$dir" "$mode_exec"
+        _install_dir "$dir" "$dir_mode"
     done
 
     # Set secrets directory to more restrictive permissions
@@ -1454,6 +1727,9 @@ _setup_files() {
     _log STEP "_setup_files: installing required files in ${csm_configs}"
 
     _ensure_core_source
+    if [[ "$dry_run" != 1 && ! -f "${CSM_REPO_PATH}/${CSM_CORE_FILE}" ]]; then
+        _die "${CSM_CORE_FILE} was not found in ${CSM_REPO_PATH}. Run the installer from a full checkout, or check network access for the standalone download."
+    fi
 
     for file in "${file_list[@]}"; do
         if [[ "$file" == "${CSM_CORE_FILE}" ]]; then
@@ -1462,54 +1738,51 @@ _setup_files() {
             file_mode="$mode_conf"
         fi
         src_file="${CSM_REPO_PATH}/${file}"
-        if [[ ! -f "$src_file" ]]; then src_file="/dev/null"; fi
         _install_file "$src_file" "${csm_configs}" "$file_mode"
     done
 
-    # Ensure user.conf exists with current values
-    local user_conf="${csm_configs}/user.conf"
-    if [[ ! -f "$user_conf" ]]; then
-        if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would create user.conf in ${csm_configs}"
-        else
-            _log STEP "Creating user.conf with current values"
-            _write_conf "$user_conf"
-            _log STEP "Created user.conf with current values"
-        fi
+    # user.conf records the values of this run and the version of the csm.sh just installed.
+    if [[ "$dry_run" == 1 || ( -f "${CSM_REPO_PATH}/${CSM_CORE_FILE}" && "$core_file_stale" != 1 ) ]]; then
+        CSM_VERSION="$csm_version"
     fi
+    _write_conf "${csm_configs}/${CSM_CONF_FILE}"
 }
 
+# Creates a network unless it exists: attachable overlay on an active Docker
+# swarm, bridge otherwise. $2 = "internal" creates it with no route to outside networks.
 _ensure_network() {
-    local net_name="$1"
-    local cmd="$csm_runtime"
+    local net_name="$1" kind="${2:-}"
+    local -a opts=()
+    [[ "$kind" == "internal" ]] && opts=(--internal)
 
     # Check if the network already exists
-    if $var_sudo "$cmd" network inspect "$net_name" >/dev/null 2>&1; then
+    if _rt network inspect "$net_name" >/dev/null 2>&1; then
         _log PASS "Custom network '$net_name' exists."
+        # Swarm services attach only to swarm-scoped networks.
+        if [[ "$csm_runtime" == "docker" ]] && _detect_swarm \
+            && [[ "$(_rt network inspect -f '{{.Scope}}' "$net_name" 2>/dev/null)" == "local" ]]; then
+            _log WARN "'$net_name' is a local bridge network, which Swarm stacks cannot use. Recreate it as an overlay: docker network rm ${net_name} && csm net create"
+        fi
         return 0
     fi
 
-    # Network doesn't exist - create it
-    _log STEP "Network '$net_name' does not exist"
-    # Check if Swarm is active to determine network driver (docker-only concept)
-    if [[ "$cmd" == "docker" ]] && _detect_swarm; then
-        if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would create Docker Swarm overlay network '$net_name'"
-        else
-            _log STEP "_ensure_network: creating docker swarm overlay network $net_name"
-            $var_sudo docker network create --driver overlay --attachable "$net_name" >/dev/null 2>&1 \
-                && _log PASS "Docker Swarm overlay network '$net_name' created." \
-                || _log WARN "Failed to create Docker Swarm network '$net_name'."
-        fi
+    # Swarm decides the network driver (docker-only concept)
+    local driver_desc="bridge"
+    if [[ "$csm_runtime" == "docker" ]] && _detect_swarm; then
+        driver_desc="overlay"
+        opts+=(--driver overlay --attachable)
+    fi
+
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would create ${kind:+$kind }${driver_desc} network '$net_name'"
+        return 0
+    fi
+
+    _log STEP "_ensure_network: creating ${kind:+$kind }${driver_desc} network $net_name"
+    if _rt network create "${opts[@]}" "$net_name" >/dev/null 2>&1; then
+        _log PASS "${driver_desc^} network '$net_name' created${kind:+ ($kind)}."
     else
-        if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would create bridge network '$net_name'"
-        else
-            _log STEP "_ensure_network: creating bridge network $net_name"
-            $var_sudo $csm_runtime network create "$net_name" >/dev/null 2>&1 \
-                && _log PASS "Bridge network '$net_name' created." \
-                || _log WARN "Failed to create bridge network '$net_name'."
-        fi
+        _log WARN "Failed to create ${driver_desc} network '$net_name'. Create it later with: csm net create"
     fi
 }
 
@@ -1520,21 +1793,28 @@ _setup_network() {
 
     # Check for no container runtime
     if [[ -z "$csm_runtime" ]]; then
-        _log WARN "No container runtime detected. Skipping network setup."
         if [[ "$dry_run" == 1 ]]; then
-            _log INFO "Would skip network creation (no runtime)"
+            _log INFO "Would create networks '$net_external' and '$net_internal' once a runtime is installed"
+        else
+            _log WARN "No container runtime detected. Skipping network setup; run 'csm net create' later."
         fi
-        return 1
+        return 0
     fi
 
-    # Both networks are mandatory: external (edge-facing) and internal (swarm).
+    # Both networks are mandatory: external (edge-facing) and internal (no outside route).
     _ensure_network "$net_external"
-    _ensure_network "$net_internal"
+    _ensure_network "$net_internal" internal
 }
 
 # =============================================================================
 # SYMLINKS
 # =============================================================================
+
+# Gives paths created by a root-run step of a user install to the invoking user.
+_own_for_user() {
+    [[ "$running_as_root" == true && "${system_mode:-0}" == 0 && -n "${SUDO_USER:-}" ]] || return 0
+    chown -h "${target_user}:" "$@" 2>/dev/null || true
+}
 
 _setup_symlinks() {
     _log STEP "_setup_symlinks: checking and creating symlinks"
@@ -1545,8 +1825,9 @@ _setup_symlinks() {
     links+=("${bin_link}:${csm_configs}/${CSM_CORE_FILE}")
 
     # Ensure the bin directory exists for user installs
-    if [[ "${system_mode:-0}" == 0 ]]; then
+    if [[ "${system_mode:-0}" == 0 && "$dry_run" != 1 && ! -d "$(dirname "$bin_link")" ]]; then
         mkdir -p "$(dirname "$bin_link")"
+        _own_for_user "${user_home}/.local" "$(dirname "$bin_link")"
     fi
 
     for link_spec in "${links[@]}"; do
@@ -1562,6 +1843,7 @@ _setup_symlinks() {
                 else
                     [[ "$needs_sudo" == 1 ]] && $var_sudo rm -f "$source" || rm -f "$source"
                     [[ "$needs_sudo" == 1 ]] && $var_sudo ln -sf "$target" "$source" || ln -sf "$target" "$source"
+                    _own_for_user "$source"
                     _log STEP "Corrected symlink: $source"
                 fi
             fi
@@ -1570,8 +1852,11 @@ _setup_symlinks() {
                 _log INFO "Would create symlink: $source -> $target"
             else
                 [[ "$needs_sudo" == 1 ]] && $var_sudo ln -sf "$target" "$source" || ln -sf "$target" "$source"
+                _own_for_user "$source"
                 _log STEP "Created symlink: $source"
             fi
+        elif [[ "$dry_run" != 1 ]]; then
+            _log WARN "$source exists and is not a symlink; leaving it in place (expected a link to $target)."
         fi
     done
 
@@ -1601,6 +1886,7 @@ _link_sm() {
         $var_sudo ln -snf "$target" "$sm_link"
     else
         ln -snf "$target" "$sm_link"
+        _own_for_user "$sm_link"
     fi
     _log STEP "Linked short name: $sm_link"
 }
@@ -1632,16 +1918,29 @@ _ensure_user_path() {
 
     local bin_dir="${user_home}/.local/bin"
 
-    # Already on PATH: nothing to do.
-    case ":${PATH}:" in
-        *":${bin_dir}:"*) _log STEP "_ensure_user_path: ${bin_dir} already on PATH"; return 0 ;;
-    esac
+    # Already on PATH: nothing to do. Under sudo, PATH and SHELL are root's, so
+    # the user's rc file is checked instead.
+    local via_sudo=0
+    [[ "$running_as_root" == true && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && via_sudo=1
+    if [[ "$via_sudo" == 0 ]]; then
+        case ":${PATH}:" in
+            *":${bin_dir}:"*) _log STEP "_ensure_user_path: ${bin_dir} already on PATH"; return 0 ;;
+        esac
+    fi
 
-    # Pick the interactive rc for the user's shell.
-    local shell_rc
-    case "$(basename "${SHELL:-/bin/bash}")" in
-        zsh) shell_rc="${user_home}/.zshrc" ;;
-        *)   shell_rc="${user_home}/.bashrc" ;;
+    # Pick the interactive rc for the user's login shell.
+    local user_shell="${SHELL:-/bin/bash}" shell_rc
+    if _check_cmd getent; then
+        user_shell="$(getent passwd "$target_user" | cut -d: -f7)"
+        user_shell="${user_shell:-${SHELL:-/bin/bash}}"
+    fi
+    case "$(basename "$user_shell")" in
+        zsh)     shell_rc="${user_home}/.zshrc" ;;
+        bash|sh) shell_rc="${user_home}/.bashrc" ;;
+        *)
+            _log INFO "Add ${bin_dir} to the PATH of your shell ($(basename "$user_shell")) so csm is found."
+            return 0
+            ;;
     esac
 
     local manual_cmd="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ${shell_rc}"
@@ -1678,6 +1977,7 @@ _ensure_user_path() {
         return 0
     fi
 
+    _own_for_user "$shell_rc"
     _log PASS "Added ~/.local/bin to PATH in ${shell_rc}"
     _log INFO "Run 'source ${shell_rc}' or open a new shell for csm to be found."
 }
@@ -1690,7 +1990,12 @@ _verify_ownership() {
     _log STEP "_verify_ownership: checking current ownership of ${csm_dir}..."
     local current_group current_perms owner
 
-    read -r owner current_group <<< "$(_get_file_info "$csm_dir")"
+    if [[ ! -d "$csm_dir" ]]; then
+        [[ "$dry_run" == 1 ]] && _log INFO "Would set group ${csm_group} and mode 2770 on ${csm_dir}"
+        return 0
+    fi
+
+    read -r owner current_group _ <<< "$(_get_file_info "$csm_dir")"
     _log STEP "Current group: $current_group, target: $csm_group"
 
     if [[ "$current_group" != "$csm_group" ]]; then
@@ -1766,6 +2071,12 @@ _remove_csm() {
         _log INFO "Your stacks will not be touched, but ${CSM_CONF_FILE} and templates, will be removed."
     fi
 
+    if [[ ! -L "$bin_link" && ! -f "${csm_configs}/${CSM_CORE_FILE}" ]] \
+        && ! [[ "$forced_mode" == 1 && -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then
+        _log WARN "No CSM install found: ${bin_link} is not a link and ${csm_configs}/${CSM_CORE_FILE} does not exist. Nothing to remove."
+        exit 0
+    fi
+
     _confirm_yes "Proceed with removal?" || { _log INFO "Cancelled."; exit 0; }
 
     _remove_mode_symlinks
@@ -1822,11 +2133,33 @@ _remove_csm() {
 # MIGRATE (switch between user and system install)
 # =============================================================================
 
-# True if a stack has any running local containers or is a deployed swarm stack.
+# Returns 0 if a stack is running (containers or swarm stack) in any installed runtime,
+# 1 if every runtime reports none, 2 if a runtime could not be queried.
 _stack_has_running_containers() {
-    local stack="$1"
-    [[ -n "$($csm_runtime ps --filter "label=com.docker.compose.project=${stack}" --filter status=running --quiet 2>/dev/null)" ]] && return 0
-    [[ "$csm_runtime" == "docker" ]] && docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qxF "$stack" && return 0
+    local stack="$1" project rt ids unknown=0
+    # The compose project label is the directory name lowercased and limited to [a-z0-9_-].
+    project="${stack,,}"
+    project="${project//[^a-z0-9_-]/}"
+    project="${project#"${project%%[a-z0-9]*}"}"
+    local -a query=(ps --filter "label=com.docker.compose.project=${project}" --filter status=running --quiet)
+
+    for rt in docker podman; do
+        _check_cmd "$rt" || continue
+        if ids="$(_rt_as "$rt" "${query[@]}" 2>/dev/null)"; then
+            [[ -n "$ids" ]] && return 0
+        else
+            unknown=1
+        fi
+        # Under sudo, podman also has root's own containers beside the invoking user's.
+        if [[ "$rt" == "podman" && "$running_as_root" == true && -n "${SUDO_USER:-}" ]]; then
+            ids="$(podman "${query[@]}" 2>/dev/null)" || true
+            [[ -n "$ids" ]] && return 0
+        fi
+    done
+    if _check_cmd docker && grep -qxF -- "$stack" <<<"$(_rt_as docker stack ls --format '{{.Name}}' 2>/dev/null)"; then
+        return 0
+    fi
+    [[ "$unknown" == 1 ]] && return 2
     return 1
 }
 
@@ -1843,7 +2176,7 @@ _migrate_csm() {
     _vars_setup
 
     local old_system_mode="$system_mode" old_csm_dir="$CSM_DIR" \
-          old_csm_configs="$CSM_CONFIGS" old_repo_path="$CSM_REPO_PATH"
+          old_csm_configs="$CSM_CONFIGS"
 
     # system_mode itself stays at the old value until _remove_mode_symlinks runs below.
     system_mode_forced="$_target"
@@ -1859,8 +2192,8 @@ _migrate_csm() {
 
     # Resolve CSM_DIR to its real path: find won't descend into a symlink start
     # argument, and mv on a symlink relocates the link, not its target.
-    local _resolved_csm_dir
-    _resolved_csm_dir="$(readlink -f "$old_csm_dir" 2>/dev/null)"
+    local _resolved_csm_dir _link_csm_dir="$old_csm_dir"
+    _resolved_csm_dir="$(readlink -f "$old_csm_dir" 2>/dev/null)" || true
     if [[ -n "$_resolved_csm_dir" && "$_resolved_csm_dir" != "$old_csm_dir" ]]; then
         _log WARN "CSM_DIR (${old_csm_dir}) resolves through a symlink to ${_resolved_csm_dir} — migrating the real directory found there, not the link."
         old_csm_dir="$_resolved_csm_dir"
@@ -1895,10 +2228,13 @@ _migrate_csm() {
     local -a bind_warnings=()
     local _stack _compose
     for _stack in "${stacks[@]}"; do
-        for _compose in "${old_csm_dir}/${_stack}/${CSM_YML_LOCAL}" "${old_csm_dir}/${_stack}/${CSM_YML_SWARM}" \
-                         "${old_csm_dir}/${_stack}/compose.yml" "${old_csm_dir}/${_stack}/docker-compose.yml"; do
-            [[ -f "$_compose" ]] || continue
-            grep -qF "${old_csm_dir}/${_stack}" "$_compose" 2>/dev/null && bind_warnings+=("${_stack} (${_compose})")
+        for _compose in "${old_csm_dir}/${_stack}"/compose.yaml "${old_csm_dir}/${_stack}"/compose.yml \
+                         "${old_csm_dir}/${_stack}"/*-compose.yaml "${old_csm_dir}/${_stack}"/*-compose.yml \
+                         "${old_csm_dir}/${_stack}"/.env; do
+            [[ -f "$_compose" && ! -L "$_compose" ]] || continue
+            if grep -qF -e "${old_csm_dir}/" -e "${_link_csm_dir}/" "$_compose" 2>/dev/null; then
+                bind_warnings+=("${_stack} (${_compose})")
+            fi
         done
     done
 
@@ -1914,27 +2250,54 @@ _migrate_csm() {
     _confirm_yes "Proceed with migrating CSM_DIR from ${old_csm_dir} to ${new_csm_dir}?" || { _log INFO "Cancelled."; exit 0; }
 
     # Stop stacks using the currently-installed core script (still at the old location).
+    # A stack still running afterwards blocks the move unless --force is given.
+    local -a stopped_stacks=()
+    local _state _tries
     for _stack in "${stacks[@]}"; do
         if [[ "$dry_run" == 1 ]]; then
             _log INFO "Would stop stack: ${_stack}"
-        elif ! _stack_has_running_containers "$_stack"; then
+            continue
+        fi
+        _state=0
+        _stack_has_running_containers "$_stack" || _state=$?
+        if [[ "$_state" == 1 ]]; then
             _log STEP "Stack '${_stack}' is not running; nothing to stop."
+            continue
+        fi
+        [[ "$_state" == 2 ]] && _log WARN "Could not query the container runtime for stack '${_stack}'; stopping it to be safe."
+
+        _log STEP "Stopping stack: ${_stack}"
+        # Rootless podman stacks are stopped as the user who runs them.
+        local -a _stop=("${old_csm_configs}/${CSM_CORE_FILE}" --down "${_stack}")
+        [[ "$csm_runtime" == "podman" ]] && _stop=(_as_user "${_stop[@]}")
+        if "${_stop[@]}"; then
+            # A swarm stack takes a moment to disappear after its removal is accepted.
+            _tries=0
+            while _stack_has_running_containers "$_stack" && (( _tries < 30 )); do
+                sleep 1
+                _tries=$((_tries + 1))
+            done
+        fi
+        _state=0
+        _stack_has_running_containers "$_stack" || _state=$?
+        if [[ "$_state" == 1 ]]; then
+            stopped_stacks+=("$_stack")
+        elif [[ "$forced_mode" == 1 ]]; then
+            _log WARN "Stack '${_stack}' could not be confirmed stopped; continuing because --force was given."
+        elif [[ "$_state" == 2 ]]; then
+            _log EXIT "An installed container runtime could not be queried, so '${_stack}' could not be confirmed stopped. Start its daemon, or re-run with --force if that runtime holds no stacks."
         else
-            _log STEP "Stopping stack: ${_stack}"
-            if ! "${old_csm_configs}/${CSM_CORE_FILE}" --down "${_stack}"; then
-                if [[ "$forced_mode" == 1 ]]; then
-                    _log WARN "Failed to stop stack '${_stack}'; continuing because --force was given."
-                else
-                    _log EXIT "Failed to stop stack '${_stack}'. Refusing to migrate while it may still be running (re-run with --force to migrate anyway, or verify/stop it manually first)."
-                fi
-            fi
+            _log EXIT "Stack '${_stack}' could not be confirmed stopped. Refusing to migrate while it may still be running (stop it manually, or re-run with --force to migrate anyway)."
         fi
     done
 
+    # The target tier's group and membership are settled before anything moves.
+    system_mode="$_target"
+    _create_group
+    system_mode="$old_system_mode"
+
     # Remove the OLD tier's symlinks before the move (system_mode is still the old value here).
     _remove_mode_symlinks
-
-    system_mode="$_target"
 
     local _priv=""
     [[ "$old_system_mode" == 1 || "$_target" == 1 ]] && _priv="$var_sudo"
@@ -1946,31 +2309,26 @@ _migrate_csm() {
     else
         $_priv mkdir -p "$(dirname "$new_csm_dir")"
         # -T: treat new_csm_dir as the destination itself, never as a dir to move old_csm_dir into.
-        $_priv mv -T "$old_csm_dir" "$new_csm_dir" || _log EXIT "Failed to move ${old_csm_dir} to ${new_csm_dir}"
+        if ! $_priv mv -T "$old_csm_dir" "$new_csm_dir"; then
+            # The old tier's links are put back so csm keeps working from the old location.
+            _setup_symlinks || true
+            _log EXIT "Failed to move ${old_csm_dir} to ${new_csm_dir}; the install is unchanged."
+        fi
         _log PASS "Moved ${old_csm_dir} -> ${new_csm_dir}"
     fi
 
     # Re-point globals at the new tier and re-run the standard per-tier setup.
+    system_mode="$_target"
     CSM_DIR="$new_csm_dir"
     CSM_SYSTEM_INSTALL="$_target"
-    [[ "$old_repo_path" == "${old_csm_dir}"/* ]] && CSM_REPO_PATH="${new_csm_dir}${old_repo_path#"$old_csm_dir"}"
-    _derive_csm_paths "$old_csm_dir"
-    csm_dir="$CSM_DIR"
-    csm_configs="$CSM_CONFIGS"
-    csm_backups="$CSM_BACKUPS"
-    csm_secrets="$CSM_SECRETS"
-    csm_templates="$CSM_TEMPLATES"
+    # Paths recorded under either spelling of the old directory follow the move.
+    local _old
+    for _old in "$old_csm_dir" "$_link_csm_dir"; do
+        _derive_csm_paths "$_old"
+    done
+    _apply_vars
     csm_user_conf="${CSM_CONFIGS}/${CSM_CONF_FILE}"
 
-    if [[ "$system_mode" == 0 ]]; then
-        bin_link="${user_home}/.local/bin/csm"
-    else
-        bin_link="/usr/local/bin/csm"
-    fi
-
-    dirs_list=("${CSM_DIR}" "${CSM_BACKUPS}" "${CSM_CONFIGS}" "${CSM_SECRETS}" "${CSM_TEMPLATES}")
-
-    _create_group
     _setup_folders
     _verify_ownership
     _write_conf "$csm_user_conf"
@@ -2004,13 +2362,17 @@ _migrate_csm() {
     fi
 
     if [[ "${#stacks[@]}" -gt 0 ]]; then
-        _log INFO "Stacks were stopped and left stopped: ${stacks[*]}"
+        if [[ "${#stopped_stacks[@]}" -gt 0 ]]; then
+            _log INFO "Stacks stopped for the migration and left stopped: ${stopped_stacks[*]}"
+        fi
         if [[ "${#bind_warnings[@]}" -gt 0 ]]; then
             _log WARN "Review these before restarting (absolute path referenced the old location):"
             local _w
             for _w in "${bind_warnings[@]}"; do _log WARN "  - ${_w}"; done
         fi
-        _log INFO "Run 'csm up <stack>' for each stack once reviewed."
+        if [[ "$dry_run" == 1 || "${#stopped_stacks[@]}" -gt 0 ]]; then
+            _log INFO "Run 'csm up <stack>' for each stopped stack once reviewed."
+        fi
     fi
     exit 0
 }
@@ -2019,88 +2381,141 @@ _migrate_csm() {
 # UPDATE
 # =============================================================================
 
+# Exits when a user install runs as root through sudo.
+_refuse_sudo_user_install() {
+    if [[ "${system_mode:-0}" == 0 && "$running_as_root" == true && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        _log FAIL "A user install does not need sudo, and running it as root would leave root-owned files in ${user_home}."
+        _log INFO "Re-run without sudo, or add --system for a system install. If an earlier sudo run left root-owned files, return them first:"
+        _die "  sudo chown -R ${target_user}: '${CSM_DIR}' '${user_home}/.local/bin'"
+    fi
+}
+
 _update_csm() {
     local installer_version="${csm_version}"
     _vars_setup
+    _refuse_sudo_user_install
+    _refuse_second_tier
+
+    # Nothing installed yet: a plain install does everything an update would.
+    if [[ ! -f "${csm_configs}/${CSM_CORE_FILE}" ]]; then
+        _log INFO "No existing csm.sh found in ${csm_configs}; running a full install instead."
+        _install_csm
+        exit 0
+    fi
+
     _check_user_conf "${csm_configs}/${CSM_CONF_FILE}"
 
     _log INFO "Container Stack Manager updater starting..."
 
-    local has_existing_csm=false
-    local current_version="unknown"
-    if [[ -f "${csm_configs}/${CSM_CORE_FILE}" ]]; then
-        has_existing_csm=true
-        current_version=$(awk -F= '$1=="CSM_VERSION"{gsub(/["'"'"']/, "", $2); print $2}' \
-            "${csm_configs}/${CSM_CONF_FILE}" 2>/dev/null)
-        current_version="${current_version:-unknown}"
-        if [[ "$current_version" != "$installer_version" ]]; then
-            _log INFO "Current version: ${mgn}${current_version}${rst}. Updating to version: ${mgn}${installer_version}${rst}"
-        else
-            _log INFO "Current version: ${mgn}${current_version}${rst} matches installer. Redeploy script anyway?"
-        fi
+    local current_version="${csm_installed_version:-unknown}"
+    if [[ "$current_version" != "$installer_version" ]]; then
+        _log INFO "Current version: ${mgn}${current_version}${rst}. Updating to version: ${mgn}${installer_version}${rst}"
+    else
+        _log INFO "Current version: ${mgn}${current_version}${rst} matches installer. Redeploy script anyway?"
     fi
 
+    # System installs (/srv/stacks) need elevated file operations
+    local run_priv=""
+    [[ "${system_mode:-0}" == 1 ]] && run_priv="$var_sudo"
+
     local did_update=false
-    if [[ "$has_existing_csm" == true ]]; then
-        if [[ "$forced_mode" == 1 ]] || _confirm_yes "Backup and overwrite ${csm_configs}/${CSM_CORE_FILE}?"; then
-            # System installs (/srv/stacks) need elevated file operations
-            local run_priv=""
-            [[ "${system_mode:-0}" == 1 ]] && run_priv="$var_sudo"
+    if [[ "$forced_mode" == 1 ]] || _confirm_yes "Backup and overwrite ${csm_configs}/${CSM_CORE_FILE}?"; then
+        # The source cache supplies csm.sh for a lone installer, and for a non-git directory
+        # whose csm.sh equals the installed one while the installer's version differs.
+        if [[ "$CSM_REPO_PATH" == "$script_path" && ! -d "${script_path}/.git" \
+              && "$current_version" != "$installer_version" ]] \
+              && cmp -s "${script_path}/${CSM_CORE_FILE}" "${csm_configs}/${CSM_CORE_FILE}"; then
+            _log WARN "${CSM_CORE_FILE} beside this installer is the installed version ${current_version}; using the source cache ${CSM_CONFIGS}/.source."
+            CSM_REPO_PATH="${CSM_CONFIGS}/.source"
+        fi
+        _ensure_core_source
+        local new_core="${CSM_REPO_PATH}/${CSM_CORE_FILE}"
+
+        if [[ "$dry_run" == 1 ]]; then
+            _log INFO "Would back up ${csm_configs}/${CSM_CORE_FILE} to ${CSM_BACKUPS} and install ${new_core} over it"
+        elif [[ ! -f "$new_core" ]]; then
+            _log FAIL "No ${CSM_CORE_FILE} to install at ${new_core}; the installed copy is unchanged."
+        elif [[ "$core_file_stale" == 1 && "$current_version" != "$installer_version" ]]; then
+            _log FAIL "Could not download ${CSM_CORE_FILE} ${installer_version}; the installed copy is unchanged. Check network connectivity and run the update again."
+        else
             local backup_dir="${CSM_BACKUPS}"
             $run_priv mkdir -p "$backup_dir"
-            local backup_file="${backup_dir}/csm-$(date +%Y%m%d_%H%M%S).sh"
+            local backup_file="${backup_dir}/csm-$(date +%Y%m%d_%H%M%S).sh" backup_tmp
             _log STEP "Backing up current csm.sh to ${backup_file}"
-            $run_priv cp -f "${csm_configs}/${CSM_CORE_FILE}" "$backup_file"
-            [[ "${system_mode:-0}" == 1 ]] && $run_priv chown "${csm_uid}:${csm_gid}" "$backup_file" 2>/dev/null || true
-            $run_priv chmod "$mode_conf" "$backup_file" 2>/dev/null || true
+            # The copy is written under a private name and renamed, so a link planted at the backup name is replaced, not followed.
+            backup_tmp="$($run_priv mktemp "${backup_dir}/.csm-backup.XXXXXX")"
+            $run_priv cp -f "${csm_configs}/${CSM_CORE_FILE}" "$backup_tmp"
+            [[ "${system_mode:-0}" == 1 ]] && $run_priv chown "${csm_uid}:${csm_gid}" "$backup_tmp" 2>/dev/null || true
+            $run_priv chmod "$mode_conf" "$backup_tmp" 2>/dev/null || true
+            $run_priv mv -f "$backup_tmp" "$backup_file"
 
             # Install updated file (force to ensure overwrite)
             _log STEP "Installing updated csm.sh"
-            _install_file "${script_path}/${CSM_CORE_FILE}" "${csm_configs}" "$mode_exec" --force
+            _install_file "$new_core" "${csm_configs}" "$mode_exec" --force
 
             did_update=true
         fi
     fi
 
     # Always refresh symlinks, regardless of whether the script file was replaced.
-    _log STEP "Ensuring symlinks point to csm.sh"
-    if [[ "${system_mode:-0}" == 0 ]]; then
-        mkdir -p "$(dirname "$bin_link")"
-        ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "Would ensure ${bin_link} points to ${csm_configs}/${CSM_CORE_FILE}"
     else
-        $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
-        ln -snf "${csm_dir}" "$csm_link"
+        _log STEP "Ensuring symlinks point to csm.sh"
+        if [[ "${system_mode:-0}" == 0 ]]; then
+            mkdir -p "$(dirname "$bin_link")"
+            ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+        else
+            $var_sudo ln -snf "${csm_configs}/${CSM_CORE_FILE}" "$bin_link"
+            # The home shortcut is only created or re-pointed when nothing else sits at that path.
+            if [[ -L "$csm_link" || ! -e "$csm_link" ]]; then
+                _as_user ln -snf "${csm_dir}" "$csm_link" 2>/dev/null || true
+            fi
+        fi
     fi
     _link_sm
     _ensure_user_path
 
-    # Bump CSM_VERSION only if csm.sh was actually replaced, then persist config.
-    if [[ -f "${csm_configs}/${CSM_CONF_FILE}" ]]; then
-        if [[ "$did_update" == true ]]; then
-            CSM_VERSION="$installer_version"
-        fi
-        _write_conf "${csm_configs}/${CSM_CONF_FILE}"
+    # CSM_VERSION follows the csm.sh that is installed; user.conf is persisted either way.
+    if [[ "$did_update" == true ]]; then
+        CSM_VERSION="$installer_version"
     fi
+    _write_conf "${csm_configs}/${CSM_CONF_FILE}"
 
-    if [[ "$has_existing_csm" == true ]]; then
-        if [[ "$did_update" == true ]]; then
-            echo ""
-            _log PASS "CSM updated successfully! New version: ${mgn}${installer_version}${rst}"
-            _log INFO "Run 'hash -r' (or start a new shell) for the changes to take effect."
-        else
-            _log INFO "CSM update skipped."
-        fi
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "DRY-RUN: no changes made."
+    elif [[ "$did_update" == true ]]; then
+        echo ""
+        _log PASS "CSM updated successfully! New version: ${mgn}${installer_version}${rst}"
+        _log INFO "Run 'hash -r' (or start a new shell) for the changes to take effect."
     else
-        _install_csm
+        _log INFO "CSM update skipped."
     fi
     exit 0
 }
 
+# Stops a --user/--system install when the other tier already holds an install.
+_refuse_second_tier() {
+    [[ -n "$system_mode_forced" ]] || return 0
+    local wanted="$system_mode_forced" other_dir own_dir other_name="system" wanted_name="user"
+    [[ "$wanted" == 1 ]] && { other_name="user"; wanted_name="system"; }
+    own_dir="$(_discover_csm_dir)"
+    system_mode_forced=$((1 - wanted))
+    other_dir="$(_discover_csm_dir)"
+    system_mode_forced="$wanted"
+    # A directory reached without this tier's own csm link belongs to the other tier.
+    if [[ -n "$other_dir" && ( "$other_dir" != "$CSM_DIR" || -z "$own_dir" ) ]]; then
+        _die "A ${other_name} install already exists at ${other_dir}. Move it with './${script_file} --migrate ${wanted_name}', or remove it first with './${script_file} --remove'."
+    fi
+}
+
 _install_csm() {
     _vars_setup
+    _refuse_sudo_user_install
+    _refuse_second_tier
     _check_user_conf "$csm_user_conf"
 
-    if [[ "$csm_version" != "$csm_installed_version" ]]; then
+    if [[ "$csm_installed_version" != "undefined" && "$csm_version" != "$csm_installed_version" ]]; then
         _log INFO "Current version, v-$csm_installed_version, will be replaced with v-$csm_version."
     else
         _log INFO "Container Stack Manager v-${mgn}${csm_version}${rst} - installer starting."
@@ -2110,10 +2525,11 @@ _install_csm() {
         _log WARN "FORCE MODE ACTIVE: Existing configs will be overwritten and prompts bypassed."
     fi
 
+    # Runtime first: the group step then joins the group of a runtime installed in this run.
     _detect_pkg_manager
     _user_input
-    _create_group
     _install_runtime
+    _create_group
     _check_service
     _setup_network
     _setup_folders
@@ -2123,19 +2539,19 @@ _install_csm() {
     _verify_ownership
 
     echo ""
+    if [[ "$dry_run" == 1 ]]; then
+        _log INFO "DRY-RUN: no changes made."
+        return 0
+    fi
     _log PASS "CSM installation complete!"
     echo ""
     _log INFO "Next steps:"
     _log INFO "  1. Edit user.conf      : csm --config edit"
     _log INFO "  2. View your stacks    : csm --list"
     _log INFO "  3. Show commands list  : csm --help"
-    # Logout reminder only applies to system installs (group membership)
-    if [[ "${system_mode:-0}" == 1 ]]; then
-        local check_user="${SUDO_USER:-$USER}"
-        if ! groups "$check_user" 2>/dev/null | grep -qw "$csm_group"; then
-            echo
-            _log WARN "Remember to log out and back in so your $csm_group group membership takes effect."
-        fi
+    if [[ "$group_membership_added" == 1 ]]; then
+        echo
+        _log WARN "Remember to log out and back in so your $csm_group group membership takes effect."
     fi
 }
 
@@ -2157,9 +2573,9 @@ ${bld}Options:${rst}
     -f | --force        Overwrite script and config files without confirmation.
     -h | --help         Show this help message.
     -m | --migrate      Move existing install between user and system. Requires 'system' or 'user' to say which tier to migrate to.
-         --system       System install: use /srv/stacks and /usr/local/bin (requires sudo). Overrides any stored config.
-         --user         [Default mode] User install: use \$HOME/stacks and \$HOME/.local/bin (no sudo). Overrides any stored config.
-    -r | --remove       Remove all CSM scripts and unmodified config files.
+         --system       System install: use /srv/stacks and /usr/local/bin (requires sudo). Refused when a user install exists (use --migrate system).
+         --user         [Default mode] User install: use \$HOME/stacks and \$HOME/.local/bin (no sudo). Refused when a system install exists (use --migrate user).
+    -r | --remove       Remove the csm.sh core script and its symlinks (add --force to also remove user.conf and the scaffold/env files).
     -u | --update       Update the CSM core script to the latest version.
     -v | --version      Show installer version.
 
@@ -2203,7 +2619,7 @@ main() {
             -h|--help)      show_help; exit 0 ;;
             -r|--remove)    remove_mode=1; shift ;;
             -u|--update)    update_mode=1; shift ;;
-            -v|--version)   _vars_setup; _log PASS "Container Stack Manager version: ${mgn}${CSM_VERSION}${rst}"; exit 0 ;;
+            -v|--version)   _log PASS "Container Stack Manager version: ${mgn}${csm_version}${rst}"; exit 0 ;;
             -m|--migrate)   migrate_mode=1
                 case "$2" in
                     system) system_mode=1; system_mode_forced="1" ;;
@@ -2237,8 +2653,21 @@ main() {
             echo "Refusing symlinked lockfile: $LOCKFILE" >&2
             exit 1
         fi
-        exec 200>>"$LOCKFILE" || \
-            { echo "Cannot open lockfile: $LOCKFILE" >&2; exit 1; }
+        # A lock file another user left in a sticky directory cannot be opened, even by root.
+        if ! { exec 200>>"$LOCKFILE"; } 2>/dev/null; then
+            if [[ "$running_as_root" == true ]]; then
+                LOCKFILE="/run/csm-install.lock"
+            else
+                mkdir -p "${user_home}/.cache" 2>/dev/null || true
+                LOCKFILE="${user_home}/.cache/csm-install.lock"
+            fi
+            if [[ -L "$LOCKFILE" ]]; then
+                echo "Refusing symlinked lockfile: $LOCKFILE" >&2
+                exit 1
+            fi
+            exec 200>>"$LOCKFILE" || \
+                { echo "Cannot open lockfile: $LOCKFILE" >&2; exit 1; }
+        fi
         if ! flock -n 200; then
             echo "Another instance of the CSM Installer is already running." >&2
             exit 1
